@@ -25,12 +25,13 @@ import {
   clearSession,
   createTask as createTaskRequest,
   deleteTask as deleteTaskRequest,
-  getStoredUser,
+  getCurrentUser,
   getTasks as fetchTasks,
   getTaskReportUrl,
   getUsers,
-  hasSession,
+  logoutUser,
   summarizeTaskDescription,
+  updateUserRole,
   updateTask as updateTaskRequest,
 } from "./lib/api.js";
 
@@ -43,6 +44,7 @@ const navigation = [
 
 const reportTypes = ["application/pdf", "image/png", "image/jpeg"];
 const maxReportSize = 10 * 1024 * 1024;
+const canManageTasks = (user) => ["Admin", "Manager"].includes(user?.role);
 
 function getSelectedReport(formData) {
   const file = formData.get("report");
@@ -113,6 +115,36 @@ function TaskDescriptionField({ defaultValue = "", placeholder }) {
   );
 }
 
+function AssigneeField({ defaultValue = "" }) {
+  const [users, setUsers] = useState([]);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    getUsers()
+      .then((team) => {
+        if (active) setUsers(team);
+      })
+      .catch((requestError) => {
+        if (active) setError(requestError.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <label className="block text-sm font-semibold text-slate-700">Assign to employee
+      <select className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="assignedTo" defaultValue={defaultValue}>
+        <option value="">Unassigned</option>
+        {users.map((member) => <option key={member.id} value={member.id}>{member.fullName}</option>)}
+      </select>
+      {error && <span className="mt-1 block text-xs font-normal text-rose-700" role="alert">{error}</span>}
+      {!error && users.length === 0 && <span className="mt-1 block text-xs font-normal text-slate-500">No team members available to assign.</span>}
+    </label>
+  );
+}
+
 function ReportLink({ taskId, report }) {
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
@@ -173,7 +205,7 @@ function DashboardPage({ tasks, user }) {
         eyebrow="Your workspace"
         title={`Good morning${user?.fullName ? `, ${user.fullName.split(" ")[0]}` : ""}.`}
         description="Here’s what’s happening across your team."
-        action={<Link className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-800" to="/workspace/tasks/new"><Plus size={16} /> New task</Link>}
+        action={canManageTasks(user) && <Link className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-800" to="/workspace/tasks/new"><Plus size={16} /> New task</Link>}
       />
       <div className="grid gap-4 sm:grid-cols-3">
         {[
@@ -214,8 +246,8 @@ function DashboardPage({ tasks, user }) {
         ) : (
           <div className="mt-5 rounded-xl bg-slate-50 px-5 py-8 text-center">
             <p className="text-sm font-medium text-slate-700">No tasks yet</p>
-            <p className="mt-1 text-sm text-slate-500">Create your first task to get started.</p>
-            <Link className="mt-4 inline-flex items-center gap-2 text-sm font-semibold text-brand-700 hover:text-brand-800" to="/workspace/tasks/new">Create a task <ArrowRight size={15} /></Link>
+            <p className="mt-1 text-sm text-slate-500">{canManageTasks(user) ? "Create your first task to get started." : "Tasks assigned to you will appear here."}</p>
+            {canManageTasks(user) && <Link className="mt-4 inline-flex items-center gap-2 text-sm font-semibold text-brand-700 hover:text-brand-800" to="/workspace/tasks/new">Create a task <ArrowRight size={15} /></Link>}
           </div>
         )}
       </section>
@@ -223,14 +255,14 @@ function DashboardPage({ tasks, user }) {
   );
 }
 
-function TasksPage({ tasks, onDelete }) {
+function TasksPage({ tasks, onDelete, user }) {
   return (
     <>
       <PageHeading
         eyebrow="Workspace"
         title="Tasks"
         description="Keep the next steps visible and moving."
-        action={<Link className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-800" to="/workspace/tasks/new"><Plus size={16} /> New task</Link>}
+        action={canManageTasks(user) && <Link className="inline-flex items-center gap-2 rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-brand-800" to="/workspace/tasks/new"><Plus size={16} /> New task</Link>}
       />
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         {tasks.length ? tasks.map((task) => (
@@ -246,17 +278,17 @@ function TasksPage({ tasks, onDelete }) {
               <Link className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 hover:text-slate-900" to={`/workspace/tasks/${task.id}/edit`} aria-label={`Edit ${task.title}`}>
                 <Pencil size={14} /> Edit
               </Link>
-              <button className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-50" type="button" aria-label={`Delete ${task.title}`} onClick={() => {
-                if (window.confirm(`Delete "${task.title}"? This can't be undone.`)) void onDelete(task.id);
-              }}>
-                <Trash2 size={14} /> Delete
-              </button>
+              {user?.role === "Admin" && <button className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 transition hover:bg-rose-50" type="button" aria-label={`Delete ${task.title}`} onClick={() => {
+                  if (window.confirm(`Delete "${task.title}"? This can't be undone.`)) void onDelete(task.id);
+                }}>
+                  <Trash2 size={14} /> Delete
+                </button>}
             </div>
           </article>
         )) : (
           <div className="py-10 text-center">
             <p className="text-sm font-medium text-slate-700">No tasks yet</p>
-            <p className="mt-1 text-sm text-slate-500">Create your first task to get started.</p>
+            <p className="mt-1 text-sm text-slate-500">{canManageTasks(user) ? "Create your first task to get started." : "Tasks assigned to you will appear here."}</p>
           </div>
         )}
       </section>
@@ -264,7 +296,7 @@ function TasksPage({ tasks, onDelete }) {
   );
 }
 
-function EditTaskPage({ tasks, onUpdate }) {
+function EditTaskPage({ tasks, onUpdate, user }) {
   const { taskId } = useParams();
   const navigate = useNavigate();
   const [notice, setNotice] = useState("");
@@ -286,15 +318,19 @@ function EditTaskPage({ tasks, onUpdate }) {
     setNotice("");
     setIsSaving(true);
     try {
-      const report = getSelectedReport(formData);
-      await onUpdate(task.id, {
-        title: String(formData.get("title") || "").trim(),
-        description: String(formData.get("description") || "").trim(),
-        assignee: String(formData.get("assignee") || "").trim(),
-        deadline: String(formData.get("deadline") || ""),
-        priority: String(formData.get("priority") || ""),
-        status: String(formData.get("status") || ""),
-      }, report);
+      const updates = { status: String(formData.get("status") || "") };
+      let report = null;
+      if (user.role !== "Employee") {
+        Object.assign(updates, {
+          title: String(formData.get("title") || "").trim(),
+          description: String(formData.get("description") || "").trim(),
+          assignedTo: String(formData.get("assignedTo") || ""),
+          deadline: String(formData.get("deadline") || ""),
+          priority: String(formData.get("priority") || ""),
+        });
+        report = getSelectedReport(formData);
+      }
+      await onUpdate(task.id, updates, report);
       navigate("/workspace/tasks");
     } catch (error) {
       setNotice(error.message);
@@ -307,42 +343,48 @@ function EditTaskPage({ tasks, onUpdate }) {
     <>
       <PageHeading eyebrow="Tasks / Edit" title="Edit task" description="Update the task details." />
       <form className="max-w-2xl space-y-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7" onSubmit={handleSubmit}>
-        <label className="block text-sm font-semibold text-slate-700">Task title
-          <input className="mt-2 block w-full rounded-xl border border-slate-200 px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="title" defaultValue={task.title} required minLength={3} />
-        </label>
-        <TaskDescriptionField defaultValue={task.description} />
-        <label className="block text-sm font-semibold text-slate-700">Assigned to
-          <select className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="assignee" defaultValue={task.assignee}>
-            <option value="">Unassigned</option>
-            <option>Employee 01</option>
-            <option>Employee 02</option>
-            <option>Employee 03</option>
-            <option>Employee 04</option>
-          </select>
-        </label>
-        <div className="grid gap-5 sm:grid-cols-2">
-          <label className="block text-sm font-semibold text-slate-700">Deadline
-            <input className="mt-2 block w-full rounded-xl border border-slate-200 px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="deadline" type="date" defaultValue={task.deadline || ""} required />
-          </label>
-          <label className="block text-sm font-semibold text-slate-700">Priority
-            <select className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="priority" defaultValue={task.priority || "Medium"} required>
-              <option value="Low">Low</option>
-              <option value="Medium">Medium</option>
-              <option value="High">High</option>
-            </select>
-          </label>
-        </div>
+        {user.role === "Employee" ? (
+          <div className="rounded-xl bg-slate-50 p-4">
+            <p className="text-sm font-semibold text-slate-800">{task.title}</p>
+            <p className="mt-1 text-sm text-slate-600">{task.description || "No description"}</p>
+            <p className="mt-2 text-xs text-slate-500">Due {task.deadline || "not set"} · {task.priority} priority</p>
+          </div>
+        ) : (
+          <>
+            <label className="block text-sm font-semibold text-slate-700">Task title
+              <input className="mt-2 block w-full rounded-xl border border-slate-200 px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="title" defaultValue={task.title} required minLength={3} />
+            </label>
+            <TaskDescriptionField defaultValue={task.description} />
+            <AssigneeField defaultValue={task.assignedTo} />
+            <div className="grid gap-5 sm:grid-cols-2">
+              <label className="block text-sm font-semibold text-slate-700">Deadline
+                <input className="mt-2 block w-full rounded-xl border border-slate-200 px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="deadline" type="date" defaultValue={task.deadline || ""} required />
+              </label>
+              <label className="block text-sm font-semibold text-slate-700">Priority
+                <select className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="priority" defaultValue={task.priority || "Medium"} required>
+                  <option value="Low">Low</option>
+                  <option value="Medium">Medium</option>
+                  <option value="High">High</option>
+                </select>
+              </label>
+            </div>
+          </>
+        )}
+        {user.role !== "Employee" && (
+          <>
+            {task.report && <ReportLink taskId={task.id} report={task.report} />}
+            <label className="block text-sm font-semibold text-slate-700">Replace task report
+              <input className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal file:mr-3 file:rounded-lg file:border-0 file:bg-brand-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-brand-700" name="report" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" />
+              <span className="mt-1 block text-xs font-normal text-slate-500">PDF, PNG, or JPG · maximum 10 MB. Uploading replaces the current report.</span>
+            </label>
+          </>
+        )}
         <label className="block text-sm font-semibold text-slate-700">Status
           <select className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="status" defaultValue={task.status || "Open"} required>
             <option value="Open">Open</option>
             <option value="In Progress">In Progress</option>
             <option value="Completed">Completed</option>
           </select>
-        </label>
-        {task.report && <ReportLink taskId={task.id} report={task.report} />}
-        <label className="block text-sm font-semibold text-slate-700">Replace task report
-          <input className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal file:mr-3 file:rounded-lg file:border-0 file:bg-brand-50 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-brand-700" name="report" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" />
-          <span className="mt-1 block text-xs font-normal text-slate-500">PDF, PNG, or JPG · maximum 10 MB. Uploading replaces the current report.</span>
         </label>
         {notice && <p className="text-sm text-rose-700" role="alert">{notice}</p>}
         <div className="flex flex-wrap gap-3 pt-1">
@@ -369,7 +411,7 @@ function CreateTaskPage({ onCreate }) {
       await onCreate({
         title: String(formData.get("title") || "").trim(),
         description: String(formData.get("description") || "").trim(),
-        assignee: String(formData.get("assignee") || "").trim(),
+        assignedTo: String(formData.get("assignedTo") || ""),
         deadline: String(formData.get("deadline") || ""),
         priority: String(formData.get("priority") || ""),
         status: String(formData.get("status") || ""),
@@ -390,15 +432,7 @@ function CreateTaskPage({ onCreate }) {
           <input className="mt-2 block w-full rounded-xl border border-slate-200 px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="title" placeholder="e.g. Prepare launch notes" required minLength={3} />
         </label>
         <TaskDescriptionField placeholder="Add a few details about this task." />
-        <label className="block text-sm font-semibold text-slate-700">Assigned to
-          <select className="mt-2 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="assignee" defaultValue="">
-            <option value="">Unassigned</option>
-            <option>Employee 01</option>
-            <option>Employee 02</option>
-            <option>Employee 03</option>
-            <option>Employee 04</option>
-          </select>
-        </label>
+        <AssigneeField />
         <div className="grid gap-5 sm:grid-cols-2">
           <label className="block text-sm font-semibold text-slate-700">Deadline
             <input className="mt-2 block w-full rounded-xl border border-slate-200 px-3.5 py-3 text-sm font-normal outline-none transition focus:border-brand-500 focus:ring-2 focus:ring-brand-100" name="deadline" type="date" required />
@@ -432,9 +466,10 @@ function CreateTaskPage({ onCreate }) {
   );
 }
 
-function TeamPage() {
+function TeamPage({ user }) {
   const [users, setUsers] = useState([]);
   const [error, setError] = useState("");
+  const [updatingUserId, setUpdatingUserId] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -450,6 +485,21 @@ function TeamPage() {
     };
   }, []);
 
+  async function handleRoleChange(userId, role) {
+    setError("");
+    setUpdatingUserId(userId);
+    try {
+      const { user: updatedUser } = await updateUserRole(userId, role);
+      setUsers((currentUsers) => currentUsers.map((member) => (
+        member.id === updatedUser.id ? updatedUser : member
+      )));
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setUpdatingUserId("");
+    }
+  }
+
   return (
     <>
       <PageHeading eyebrow="Workspace" title="Your team" description="People with accounts in this workspace." />
@@ -460,7 +510,16 @@ function TeamPage() {
             <span className="grid size-10 place-items-center rounded-full bg-brand-50 text-sm font-bold text-brand-700">
               {member.fullName.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()}
             </span>
-            <div><h2 className="text-sm font-semibold text-slate-800">{member.fullName}</h2><p className="mt-1 text-sm text-slate-500">{member.email}</p></div>
+            <div className="min-w-0 flex-1"><h2 className="text-sm font-semibold text-slate-800">{member.fullName}</h2><p className="mt-1 text-sm text-slate-500">{member.email}</p></div>
+            {user?.role === "Admin" ? (
+              <label className="flex items-center gap-2 text-xs text-slate-500">Role
+                <select id={`role-${member.id}`} className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700" value={member.role} disabled={updatingUserId === member.id || member.id === user.id} onChange={(event) => void handleRoleChange(member.id, event.target.value)}>
+                <option value="Admin">Admin</option>
+                <option value="Manager">Manager</option>
+                <option value="Employee">Employee</option>
+                </select>
+              </label>
+            ) : <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600">{member.role}</span>}
           </article>
         )) : !error && <p className="py-10 text-center text-sm text-slate-500">No team members found.</p>}
       </section>
@@ -483,23 +542,18 @@ function EmptyPage({ type, title, description, icon: Icon }) {
 
 export default function Workspace() {
   const [tasks, setTasks] = useState([]);
-  const [user] = useState(getStoredUser);
+  const [user, setUser] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
   const navigate = useNavigate();
 
   useEffect(() => {
     let active = true;
-    if (!hasSession()) {
-      navigate("/login", { replace: true });
-      return () => {
-        active = false;
-      };
-    }
-
-    fetchTasks()
-      .then((storedTasks) => {
-        if (active) setTasks(storedTasks);
+    Promise.all([getCurrentUser(), fetchTasks()])
+      .then(([currentUser, storedTasks]) => {
+        if (!active) return;
+        setUser(currentUser);
+        setTasks(storedTasks);
       })
       .catch((requestError) => {
         if (!active) return;
@@ -518,6 +572,17 @@ export default function Workspace() {
       active = false;
     };
   }, [navigate]);
+
+  async function handleLogout() {
+    setError("");
+    try {
+      await logoutUser();
+      clearSession();
+      navigate("/login", { replace: true });
+    } catch (requestError) {
+      setError(requestError.message);
+    }
+  }
 
   async function createWorkspaceTask(task, report) {
     setError("");
@@ -565,8 +630,8 @@ export default function Workspace() {
             <span className="grid size-9 place-items-center rounded-xl bg-brand-700 text-white">P</span>
             pulseworks<span className="-ml-2 text-brand-700">.</span>
           </Link>
-          <nav className="flex flex-wrap items-center gap-1" aria-label="Workspace navigation">
-            {navigation.map(({ to, label, icon: Icon }) => (
+              <nav className="flex flex-wrap items-center gap-1" aria-label="Workspace navigation">
+                {navigation.filter(({ to }) => to !== "/workspace/team" || ["Admin", "Manager"].includes(user?.role)).map(({ to, label, icon: Icon }) => (
               <NavLink key={to} to={to} className={({ isActive }) => `inline-flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-medium transition ${isActive ? "bg-brand-50 text-brand-800" : "text-slate-500 hover:bg-slate-50 hover:text-slate-800"}`}>
                 <Icon size={16} />{label}
               </NavLink>
@@ -574,27 +639,24 @@ export default function Workspace() {
           </nav>
           <div className="flex items-center gap-3">
             {user?.fullName && <span className="hidden text-sm font-medium text-slate-600 sm:block">{user.fullName}</span>}
-            <button className="rounded-xl border border-slate-200 px-3.5 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-50" type="button" onClick={() => {
-              clearSession();
-              navigate("/login", { replace: true });
-            }}>Log out</button>
+            <button className="rounded-xl border border-slate-200 px-3.5 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-50" type="button" onClick={() => void handleLogout()}>Log out</button>
           </div>
         </div>
       </header>
       <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-12">
         {error && <p className="mb-5 rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error}</p>}
-        {isLoading ? <p className="text-sm text-slate-500" role="status">Loading workspace…</p> : (
+        {isLoading ? <p className="text-sm text-slate-500" role="status">Loading workspace…</p> : user ? (
         <Routes>
           <Route index element={<Navigate to="dashboard" replace />} />
           <Route path="dashboard" element={<DashboardPage tasks={tasks} user={user} />} />
-          <Route path="tasks" element={<TasksPage tasks={tasks} onDelete={removeTask} />} />
-          <Route path="tasks/new" element={<CreateTaskPage onCreate={createWorkspaceTask} />} />
-          <Route path="tasks/:taskId/edit" element={<EditTaskPage tasks={tasks} onUpdate={saveTaskChanges} />} />
-          <Route path="team" element={<TeamPage />} />
+          <Route path="tasks" element={<TasksPage tasks={tasks} onDelete={removeTask} user={user} />} />
+          <Route path="tasks/new" element={canManageTasks(user) ? <CreateTaskPage onCreate={createWorkspaceTask} /> : <Navigate to="/workspace/tasks" replace />} />
+          <Route path="tasks/:taskId/edit" element={<EditTaskPage tasks={tasks} onUpdate={saveTaskChanges} user={user} />} />
+          <Route path="team" element={user?.role === "Admin" || user?.role === "Manager" ? <TeamPage user={user} /> : <Navigate to="/workspace/tasks" replace />} />
           <Route path="projects" element={<EmptyPage type="projects" title="Projects" description="Your projects will appear here when you add them." icon={FolderKanban} />} />
           <Route path="*" element={<Navigate to="dashboard" replace />} />
         </Routes>
-        )}
+        ) : <p className="text-sm text-slate-500" role="status">Unable to load your session. Please sign in again.</p>}
       </main>
     </div>
   );

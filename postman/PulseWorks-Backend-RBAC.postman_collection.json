@@ -1,0 +1,492 @@
+{
+  "info": {
+    "name": "PulseWorks Backend - Cookie Auth and RBAC",
+    "description": "Set the account variables, bootstrap an Admin with ADMIN_EMAIL, then run the requests in order. The collection captures HttpOnly cookies for role-specific requests.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080/api" },
+    { "key": "noCookieBaseUrl", "value": "http://127.0.0.1:8080/api" },
+    { "key": "adminEmail", "value": "" },
+    { "key": "adminPassword", "value": "" },
+    { "key": "managerEmail", "value": "" },
+    { "key": "managerPassword", "value": "" },
+    { "key": "employeeEmail", "value": "" },
+    { "key": "employeePassword", "value": "" },
+    { "key": "adminCookie", "value": "" },
+    { "key": "managerCookie", "value": "" },
+    { "key": "employeeCookie", "value": "" },
+    { "key": "managerId", "value": "" },
+    { "key": "employeeId", "value": "" },
+    { "key": "employeeTaskId", "value": "" },
+    { "key": "managerTaskId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Auth - missing cookie returns 401",
+      "request": {
+        "method": "GET",
+        "url": "{{noCookieBaseUrl}}/auth/me"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Missing cookie is unauthorized', function () { pm.response.to.have.status(401); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - invalid cookie returns 401",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Cookie", "value": "pulseworks_token=invalid", "type": "text" }
+        ],
+        "url": "{{noCookieBaseUrl}}/auth/me"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Invalid cookie is unauthorized', function () { pm.response.to.have.status(401); });",
+              "pm.test('Invalid cookie is cleared', function () { pm.expect(pm.response.headers.get('Set-Cookie') || '').to.include('Expires=Thu, 01 Jan 1970'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - invalid login returns 401",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"{{adminEmail}}\",\"password\":\"incorrect-password\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Invalid credentials are rejected', function () { pm.response.to.have.status(401); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - Admin login",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"{{adminEmail}}\",\"password\":\"{{adminPassword}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin login succeeds', function () { pm.response.to.have.status(200); });",
+              "const cookie = pm.response.headers.get('Set-Cookie') || '';",
+              "pm.test('JWT is HttpOnly and SameSite=Lax', function () { pm.expect(cookie).to.include('HttpOnly'); pm.expect(cookie).to.include('SameSite=Lax'); });",
+              "pm.test('JWT is not returned in JSON', function () { pm.expect(pm.response.json()).not.to.have.property('token'); });",
+              "pm.collectionVariables.set('adminCookie', cookie.split(';')[0]);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - current Admin",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Cookie", "value": "{{adminCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/auth/me"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Cookie authenticates the Admin', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().user.role).to.eql('Admin'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - register Manager",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"fullName\":\"RBAC Manager\",\"email\":\"{{managerEmail}}\",\"password\":\"{{managerPassword}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/register"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Manager account is registered as Employee by default', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().user.role).to.eql('Employee'); });",
+              "const cookie = pm.response.headers.get('Set-Cookie') || '';",
+              "pm.collectionVariables.set('managerCookie', cookie.split(';')[0]);",
+              "pm.collectionVariables.set('managerId', pm.response.json().user.id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - register Employee",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"fullName\":\"RBAC Employee\",\"email\":\"{{employeeEmail}}\",\"password\":\"{{employeePassword}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/register"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee account is registered', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().user.role).to.eql('Employee'); });",
+              "const cookie = pm.response.headers.get('Set-Cookie') || '';",
+              "pm.collectionVariables.set('employeeCookie', cookie.split(';')[0]);",
+              "pm.collectionVariables.set('employeeId', pm.response.json().user.id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - Admin promotes Manager",
+      "request": {
+        "method": "PATCH",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" },
+          { "key": "Cookie", "value": "{{adminCookie}}", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"role\":\"Manager\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/users/{{managerId}}/role"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin can assign Manager role', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().user.role).to.eql('Manager'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - Manager sees employees",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Cookie", "value": "{{managerCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/users"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Manager sees employee records only', function () { pm.response.to.have.status(200); pm.expect(pm.response.json()).to.be.an('array'); pm.response.json().forEach(function (user) { pm.expect(user.role).to.eql('Employee'); }); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - Employee receives 403",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Cookie", "value": "{{employeeCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/users"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee cannot list users', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Admin creates Employee task",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" },
+          { "key": "Cookie", "value": "{{adminCookie}}", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"title\":\"Employee RBAC test task\",\"description\":\"Assigned test task\",\"assignedTo\":\"{{employeeId}}\",\"deadline\":\"\",\"priority\":\"Medium\",\"status\":\"Open\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin can create an assigned task', function () { pm.response.to.have.status(201); });",
+              "pm.collectionVariables.set('employeeTaskId', pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Manager creates Employee task",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" },
+          { "key": "Cookie", "value": "{{managerCookie}}", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"title\":\"Manager RBAC test task\",\"description\":\"Manager-owned task\",\"assignedTo\":\"{{employeeId}}\",\"deadline\":\"\",\"priority\":\"Medium\",\"status\":\"Open\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Manager can create and assign tasks', function () { pm.response.to.have.status(201); });",
+              "pm.collectionVariables.set('managerTaskId', pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Employee sees assigned tasks",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "Cookie", "value": "{{employeeCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/tasks"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee sees only assigned tasks', function () { pm.response.to.have.status(200); pm.response.json().forEach(function (task) { pm.expect(task.assignedTo).to.eql(pm.collectionVariables.get('employeeId')); }); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Employee updates status",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" },
+          { "key": "Cookie", "value": "{{employeeCookie}}", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"status\":\"In Progress\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks/{{employeeTaskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee can update assigned task status', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Employee cannot create",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" },
+          { "key": "Cookie", "value": "{{employeeCookie}}", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"title\":\"Forbidden employee task\",\"description\":\"Not permitted\",\"assignedTo\":\"{{employeeId}}\",\"deadline\":\"\",\"priority\":\"Low\",\"status\":\"Open\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee cannot create tasks', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Employee cannot edit details",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Content-Type", "value": "application/json", "type": "text" },
+          { "key": "Cookie", "value": "{{employeeCookie}}", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"title\":\"Not allowed\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks/{{employeeTaskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee task detail update is forbidden', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Manager cannot delete",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          { "key": "Cookie", "value": "{{managerCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/tasks/{{managerTaskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Only Admin can delete tasks', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - Admin can delete another user's task",
+      "request": {
+        "method": "DELETE",
+        "header": [
+          { "key": "Cookie", "value": "{{adminCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/tasks/{{managerTaskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin can delete task created by Manager', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - Admin logout clears cookie",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Cookie", "value": "{{adminCookie}}", "type": "text" }
+        ],
+        "url": "{{baseUrl}}/auth/logout"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const cookie = pm.response.headers.get('Set-Cookie') || '';",
+              "pm.test('Logout expires the auth cookie', function () { pm.response.to.have.status(200); pm.expect(cookie).to.include('Expires=Thu, 01 Jan 1970'); });"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

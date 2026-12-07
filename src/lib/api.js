@@ -1,16 +1,15 @@
-const TOKEN_KEY = "pulseworks.auth.token";
-const USER_KEY = "pulseworks.auth.user";
+const LEGACY_TOKEN_KEY = "pulseworks.auth.token";
+const LEGACY_USER_KEY = "pulseworks.auth.user";
 
 async function request(path, { method = "GET", body } = {}) {
   const headers = { Accept: "application/json" };
-  const token = localStorage.getItem(TOKEN_KEY);
-  if (token) headers.Authorization = `Bearer ${token}`;
   const isFormData = body instanceof FormData;
   if (body !== undefined && !isFormData) headers["Content-Type"] = "application/json";
 
   const response = await fetch(`/api${path}`, {
     method,
     headers,
+    credentials: "same-origin",
     body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
   });
   const data = await response.json();
@@ -23,34 +22,29 @@ async function request(path, { method = "GET", body } = {}) {
   return data;
 }
 
-function storeSession({ token, user }) {
-  localStorage.setItem(TOKEN_KEY, token);
-  localStorage.setItem(USER_KEY, JSON.stringify(user));
-}
-
-export function getStoredUser() {
-  const user = localStorage.getItem(USER_KEY);
-  return user ? JSON.parse(user) : null;
-}
-
 export function clearSession() {
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(USER_KEY);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
+  localStorage.removeItem(LEGACY_USER_KEY);
 }
 
-export function hasSession() {
-  return Boolean(localStorage.getItem(TOKEN_KEY));
+export async function getCurrentUser() {
+  const result = await request("/auth/me");
+  return result.user;
+}
+
+export function logoutUser() {
+  return request("/auth/logout", { method: "POST" });
 }
 
 export async function registerUser(details) {
   const result = await request("/auth/register", { method: "POST", body: details });
-  storeSession(result);
+  clearSession();
   return result.user;
 }
 
 export async function loginUser(credentials) {
   const result = await request("/auth/login", { method: "POST", body: credentials });
-  storeSession(result);
+  clearSession();
   return result.user;
 }
 
@@ -92,6 +86,13 @@ export function deleteTask(taskId) {
 
 export function getUsers() {
   return request("/users");
+}
+
+export function updateUserRole(userId, role) {
+  return request(`/users/${encodeURIComponent(userId)}/role`, {
+    method: "PATCH",
+    body: { role },
+  });
 }
 
 export function getTaskReportUrl(taskId) {
