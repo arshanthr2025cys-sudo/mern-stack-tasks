@@ -55,8 +55,35 @@ export function getDashboard() {
   return request("/dashboard");
 }
 
+export function getActivities(params = {}) {
+  return request("/activities", { params });
+}
+
+export function getNotifications(params = {}) {
+  return request("/notifications", { params });
+}
+
+export function markNotificationRead(activityId) {
+  return request(`/notifications/${encodeURIComponent(activityId)}/read`, { method: "PATCH" });
+}
+
+export function markAllNotificationsRead() {
+  return request("/notifications/read-all", { method: "PATCH" });
+}
+
 export function getTasks(params = {}) {
   return request("/tasks", { params });
+}
+
+export function getTaskComments(taskId) {
+  return request(`/tasks/${encodeURIComponent(taskId)}/comments`);
+}
+
+export function addTaskComment(taskId, message) {
+  return request(`/tasks/${encodeURIComponent(taskId)}/comments`, {
+    method: "POST",
+    body: { message },
+  });
 }
 
 export function createTask(task, report) {

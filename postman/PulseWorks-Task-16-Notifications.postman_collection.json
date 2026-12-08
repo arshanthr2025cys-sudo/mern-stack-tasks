@@ -1,0 +1,133 @@
+{
+  "info": {
+    "name": "PulseWorks Task 16 - Activities and Notifications",
+    "description": "Set credentials for an existing Admin, Manager, or Employee, then run in order to verify the authenticated activity feed and notification read APIs.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080/api" },
+    { "key": "email", "value": "" },
+    { "key": "password", "value": "" },
+    { "key": "sessionCookie", "value": "" },
+    { "key": "activityId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Auth - login and capture HttpOnly cookie",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"{{email}}\",\"password\":\"{{password}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Login succeeds without returning a JWT in JSON', function () { pm.response.to.have.status(200); pm.expect(pm.response.json()).not.to.have.property('token'); });",
+              "const cookie = pm.response.headers.get('Set-Cookie') || '';",
+              "pm.test('Cookie is HttpOnly', function () { pm.expect(cookie).to.include('HttpOnly'); });",
+              "pm.collectionVariables.set('sessionCookie', cookie.split(';')[0]);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Activities - retrieve recent user-visible events",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Cookie", "value": "{{sessionCookie}}" }],
+        "url": "{{baseUrl}}/activities?limit=20"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Activity feed returns recent activities', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().items).to.be.an('array'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Notifications - retrieve user inbox",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Cookie", "value": "{{sessionCookie}}" }],
+        "url": "{{baseUrl}}/notifications?limit=20"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const result = pm.response.json();",
+              "pm.test('Notifications are user-specific and include unread count', function () { pm.response.to.have.status(200); pm.expect(result.items).to.be.an('array'); pm.expect(result.unreadCount).to.be.a('number'); });",
+              "if (result.items.length) pm.collectionVariables.set('activityId', result.items[0].id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Notifications - mark one as read (if present)",
+      "request": {
+        "method": "PATCH",
+        "header": [
+          { "key": "Cookie", "value": "{{sessionCookie}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "url": "{{baseUrl}}/notifications/{{activityId}}/read"
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (!pm.collectionVariables.get('activityId')) pm.execution.skipRequest();"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.collectionVariables.get('activityId')) pm.test('Notification is marked read', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().notification.isRead).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Notifications - mark all read",
+      "request": {
+        "method": "PATCH",
+        "header": [{ "key": "Cookie", "value": "{{sessionCookie}}" }],
+        "url": "{{baseUrl}}/notifications/read-all"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Unread notifications are marked read', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().markedRead).to.be.a('number'); });"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

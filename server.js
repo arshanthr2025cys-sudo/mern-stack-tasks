@@ -1,8 +1,10 @@
 import "dotenv/config";
 import { randomBytes, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import { basename } from "node:path";
 import express from "express";
 import cookieParser from "cookie-parser";
+import { parse as parseCookies } from "cookie";
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -10,8 +12,10 @@ import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
 import { v2 as cloudinary } from "cloudinary";
 import rateLimit from "express-rate-limit";
+import { Server } from "socket.io";
 
 const app = express();
+const httpServer = createServer(app);
 const port = Number(process.env.API_PORT || 3001);
 const mongoUri = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/pulseworks";
 const jwtSecret = process.env.JWT_SECRET || randomBytes(32).toString("hex");
@@ -65,7 +69,7 @@ const managementRateLimiter = rateLimit({
   legacyHeaders: false,
   message: { message: "Too many requests. Try again in 15 minutes." },
 });
-app.use(["/api/users", "/api/teams", "/api/projects", "/api/tasks", "/api/dashboard"], managementRateLimiter);
+app.use(["/api/users", "/api/teams", "/api/projects", "/api/tasks", "/api/dashboard", "/api/activities", "/api/notifications"], managementRateLimiter);
 
 const reportUpload = multer({
   storage: multer.memoryStorage(),
@@ -105,6 +109,15 @@ const reportSchema = new mongoose.Schema(
   { _id: false },
 );
 
+const taskCommentSchema = new mongoose.Schema(
+  {
+    author: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+    message: { type: String, required: true, trim: true, maxlength: 2000 },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: true },
+);
+
 const taskSchema = new mongoose.Schema(
   {
     owner: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
@@ -118,6 +131,7 @@ const taskSchema = new mongoose.Schema(
     priority: { type: String, enum: ["Low", "Medium", "High"], default: "Medium" },
     status: { type: String, enum: taskStatuses, default: "Pending", index: true },
     report: { type: reportSchema, default: undefined },
+    comments: { type: [taskCommentSchema], default: [] },
   },
   { timestamps: true },
 );
@@ -149,10 +163,66 @@ const projectSchema = new mongoose.Schema(
 );
 projectSchema.index({ name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
 
+const activitySchema = new mongoose.Schema(
+  {
+    type: { type: String, required: true, trim: true, maxlength: 80 },
+    message: { type: String, required: true, trim: true, maxlength: 500 },
+    performedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    targetUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: "User", index: true }],
+    targetTeams: [{ type: mongoose.Schema.Types.ObjectId, ref: "Team" }],
+    task: { type: mongoose.Schema.Types.ObjectId, ref: "Task", default: null },
+    project: { type: mongoose.Schema.Types.ObjectId, ref: "Project", default: null },
+    team: { type: mongoose.Schema.Types.ObjectId, ref: "Team", default: null },
+    readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+  },
+  { timestamps: { createdAt: true, updatedAt: false } },
+);
+activitySchema.index({ targetUsers: 1, createdAt: -1 });
+activitySchema.index({ performedBy: 1, createdAt: -1 });
+
 const User = mongoose.model("User", userSchema);
 const Task = mongoose.model("Task", taskSchema);
 const Team = mongoose.model("Team", teamSchema);
 const Project = mongoose.model("Project", projectSchema);
+const Activity = mongoose.model("Activity", activitySchema);
+
+const localSocketOrigins = ["http://localhost:8080", "http://127.0.0.1:8080"];
+const configuredSocketOrigins = (process.env.CLIENT_ORIGIN || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const allowedSocketOrigins = new Set([...localSocketOrigins, ...configuredSocketOrigins]);
+const io = new Server(httpServer, {
+  cors: {
+    origin(origin, callback) {
+      if (!origin || allowedSocketOrigins.has(origin)) return callback(null, true);
+      return callback(new Error("Socket connection origin is not allowed."));
+    },
+    credentials: true,
+  },
+});
+
+io.use(async (socket, next) => {
+  const cookies = parseCookies(socket.request.headers.cookie || "");
+  const token = cookies[authCookieName];
+  if (!token) return next(new Error("Authentication required."));
+
+  try {
+    const payload = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] });
+    if (typeof payload === "string" || typeof payload.sub !== "string" || !mongoose.isValidObjectId(payload.sub)) {
+      return next(new Error("Authentication required."));
+    }
+    const user = await User.findById(payload.sub).select("_id role isActive").lean();
+    if (!user || user.isActive === false) return next(new Error("Authentication required."));
+    socket.data.userId = user._id.toString();
+    socket.data.role = user.role;
+    socket.join(`user:${user._id}`);
+    return next();
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError) return next(new Error("Authentication required."));
+    return next(error);
+  }
+});
 
 function publicUser(user) {
   return {
@@ -234,9 +304,114 @@ function publicTask(task) {
       bytes: task.report.bytes,
       uploadedAt: task.report.uploadedAt,
     } : null,
+    commentCount: task.comments?.length || 0,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   };
+}
+
+function uniqueIds(values = []) {
+  return [...new Set(values.filter(Boolean).map((value) => value.toString()))];
+}
+
+async function activeUserIds(values) {
+  const ids = uniqueIds(values);
+  if (!ids.length) return [];
+  return User.find({ _id: { $in: ids }, isActive: true }).distinct("_id");
+}
+
+async function adminRecipientIds(actorId) {
+  return User.find({ role: "Admin", isActive: true, _id: { $ne: actorId } }).distinct("_id");
+}
+
+async function teamAudience(team) {
+  return activeUserIds([team.leader, ...(team.members || [])]);
+}
+
+async function projectAudience(project) {
+  const teams = project.teams?.length
+    ? await Team.find({ _id: { $in: project.teams } }).select("leader members").lean()
+    : [];
+  const targetTeams = uniqueIds(teams.map((team) => team._id));
+  const targetUsers = await activeUserIds([
+    project.manager,
+    ...teams.map((team) => team.leader),
+    ...teams.flatMap((team) => team.members),
+  ]);
+  return { targetUsers, targetTeams };
+}
+
+async function taskAudience(task) {
+  const project = task.project
+    ? await Project.findById(task.project).select("manager teams").lean()
+    : null;
+  const teamIds = uniqueIds([task.team, ...(project?.teams || [])]);
+  const teams = teamIds.length
+    ? await Team.find({ _id: { $in: teamIds } }).select("leader members").lean()
+    : [];
+  const targetUsers = await activeUserIds([
+    task.owner,
+    task.assignedTo,
+    project?.manager,
+    ...teams.map((team) => team.leader),
+    ...teams.flatMap((team) => team.members),
+  ]);
+  return { targetUsers, targetTeams: teamIds };
+}
+
+function publicActivity(activity, userId) {
+  const performedBy = activity.performedBy;
+  return {
+    id: activity._id.toString(),
+    type: activity.type,
+    message: activity.message,
+    performedBy: performedBy?._id
+      ? { id: performedBy._id.toString(), fullName: performedBy.fullName }
+      : { id: performedBy?.toString?.() || "", fullName: "Former user" },
+    taskId: activity.task ? activity.task.toString() : "",
+    projectId: activity.project ? activity.project.toString() : "",
+    teamId: activity.team ? activity.team.toString() : "",
+    createdAt: activity.createdAt,
+    isRead: Boolean(userId && activity.readBy?.some((id) => sameId(id, userId))),
+  };
+}
+
+async function createActivity({
+  type,
+  message,
+  actor,
+  targetUsers = [],
+  targetTeams = [],
+  task = null,
+  project = null,
+  team = null,
+}) {
+  const actorId = actor._id || actor;
+  const recipients = uniqueIds(targetUsers).filter((id) => !sameId(id, actorId));
+  const activity = await Activity.create({
+    type,
+    message,
+    performedBy: actorId,
+    targetUsers: recipients,
+    targetTeams: uniqueIds(targetTeams),
+    task,
+    project,
+    team,
+  });
+  await activity.populate("performedBy", "fullName");
+  const event = publicActivity(activity);
+  const rooms = uniqueIds([actorId, ...recipients]).map((userId) => `user:${userId}`);
+  io.to(rooms).emit("activity:new", { ...event, isRead: false });
+  return event;
+}
+
+function disconnectUserSockets(userId) {
+  if (userId) io.in(`user:${userId}`).disconnectSockets(true);
+}
+
+function activityLimit(value) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? Math.min(50, Math.max(1, parsed)) : 10;
 }
 
 function issueToken(user) {
@@ -719,17 +894,24 @@ app.post("/api/auth/register", authRateLimiter, async (req, res, next) => {
     return res.status(400).json({ message: "Password must be between 8 and 72 characters." });
   }
 
+  let user;
   try {
     const passwordHash = await bcrypt.hash(password, 12);
-    const user = await User.create({ fullName, email, passwordHash });
-    setAuthCookie(res, user);
-    return res.status(201).json({ user: publicUser(user) });
+    user = await User.create({ fullName, email, passwordHash });
   } catch (error) {
     if (error.code === 11000) {
       return res.status(409).json({ message: "An account with that email already exists." });
     }
     return next(error);
   }
+  await createActivity({
+    type: "user.registered",
+    message: `${user.fullName} registered a new account.`,
+    actor: user,
+    targetUsers: await adminRecipientIds(user._id),
+  });
+  setAuthCookie(res, user);
+  return res.status(201).json({ user: publicUser(user) });
 });
 
 app.post("/api/auth/login", authRateLimiter, async (req, res) => {
@@ -751,13 +933,89 @@ app.post("/api/auth/login", authRateLimiter, async (req, res) => {
   return res.json({ user: publicUser(user) });
 });
 
-app.post("/api/auth/logout", (req, res) => {
+app.post("/api/auth/logout", (req, res, next) => {
+  const token = req.cookies?.[authCookieName];
+  if (token) {
+    try {
+      const payload = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] });
+      if (typeof payload !== "string" && typeof payload.sub === "string" && mongoose.isValidObjectId(payload.sub)) {
+        disconnectUserSockets(payload.sub);
+      }
+    } catch (error) {
+      if (!(error instanceof jwt.JsonWebTokenError)) return next(error);
+    }
+  }
   clearAuthCookie(res);
   return res.json({ message: "Signed out successfully." });
 });
 
 app.get("/api/auth/me", requireAuth, async (req, res) => {
   return res.json({ user: publicUser(req.user) });
+});
+
+app.get("/api/activities", requireAuth, async (req, res) => {
+  const filter = {
+    $or: [
+      { performedBy: req.user._id },
+      { targetUsers: req.user._id },
+    ],
+  };
+  const activities = await Activity.find(filter)
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(activityLimit(req.query.limit))
+    .populate("performedBy", "fullName")
+    .lean();
+  return res.json({ items: activities.map((activity) => publicActivity(activity, req.user._id)) });
+});
+
+app.get("/api/notifications", requireAuth, async (req, res) => {
+  const recipientFilter = {
+    targetUsers: req.user._id,
+    performedBy: { $ne: req.user._id },
+  };
+  const [activities, unreadCount] = await Promise.all([
+    Activity.find(recipientFilter)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(activityLimit(req.query.limit))
+      .populate("performedBy", "fullName")
+      .lean(),
+    Activity.countDocuments({
+      ...recipientFilter,
+      readBy: { $ne: req.user._id },
+    }),
+  ]);
+  return res.json({
+    items: activities.map((activity) => publicActivity(activity, req.user._id)),
+    unreadCount,
+  });
+});
+
+app.patch("/api/notifications/read-all", requireAuth, async (req, res) => {
+  const result = await Activity.updateMany(
+    {
+      targetUsers: req.user._id,
+      performedBy: { $ne: req.user._id },
+      readBy: { $ne: req.user._id },
+    },
+    { $addToSet: { readBy: req.user._id } },
+  );
+  return res.json({ markedRead: result.modifiedCount });
+});
+
+app.patch("/api/notifications/:activityId/read", requireAuth, async (req, res) => {
+  if (!validId(req.params.activityId)) return res.status(400).json({ message: "Activity ID is invalid." });
+  const activity = await Activity.findOne({
+    _id: req.params.activityId,
+    targetUsers: req.user._id,
+    performedBy: { $ne: req.user._id },
+  });
+  if (!activity) return res.status(404).json({ message: "Notification not found." });
+  if (!activity.readBy.some((userId) => sameId(userId, req.user._id))) {
+    activity.readBy.addToSet(req.user._id);
+    await activity.save();
+  }
+  await activity.populate("performedBy", "fullName");
+  return res.json({ notification: publicActivity(activity, req.user._id) });
 });
 
 app.get("/api/users", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res) => {
@@ -797,19 +1055,26 @@ app.post("/api/users", requireAuth, authorizeRoles("Admin"), async (req, res, ne
   if (typeof password !== "string" || password.length < 8 || password.length > 72) return res.status(400).json({ message: "Password must be between 8 and 72 characters." });
   if (!userRoles.includes(role)) return res.status(400).json({ message: "Choose a valid user role." });
   if (typeof isActive !== "boolean") return res.status(400).json({ message: "Account status must be active or inactive." });
+  let user;
   try {
-    const user = await User.create({
+    user = await User.create({
       fullName: cleanName,
       email: cleanEmail,
       passwordHash: await bcrypt.hash(password, 12),
       role,
       isActive,
     });
-    return res.status(201).json({ user: publicUser(user) });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "An account with that email already exists." });
     return next(error);
   }
+  await createActivity({
+    type: "user.created",
+    message: `${user.fullName} was created as ${user.role}${user.isActive ? "" : " (inactive)"}.`,
+    actor: req.user,
+    targetUsers: await adminRecipientIds(req.user._id),
+  });
+  return res.status(201).json({ user: publicUser(user) });
 });
 
 async function updateManagedUser(req, res, next, roleOnly = false) {
@@ -865,14 +1130,32 @@ async function updateManagedUser(req, res, next, roleOnly = false) {
       return res.status(409).json({ message: "Remove this user from employee team memberships and reassign their tasks before changing their role." });
     }
   }
+  const previousActive = user.isActive;
   Object.assign(user, updates);
+  const changed = user.isModified();
   try {
     await user.save();
-    return res.json({ user: publicUser(user) });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "An account with that email already exists." });
     return next(error);
   }
+  if (changed) {
+    const activeChanged = updates.isActive !== undefined && updates.isActive !== previousActive;
+    const type = activeChanged
+      ? updates.isActive ? "user.activated" : "user.deactivated"
+      : "user.updated";
+    const message = activeChanged
+      ? `${user.fullName} was ${user.isActive ? "activated" : "deactivated"}.`
+      : `${user.fullName}'s account was updated.`;
+    await createActivity({
+      type,
+      message,
+      actor: req.user,
+      targetUsers: await adminRecipientIds(req.user._id),
+    });
+    if (!user.isActive) disconnectUserSockets(user._id);
+  }
+  return res.json({ user: publicUser(user) });
 }
 
 app.patch("/api/users/:userId/role", requireAuth, authorizeRoles("Admin"), (req, res, next) => updateManagedUser(req, res, next, true));
@@ -896,7 +1179,15 @@ app.delete("/api/users/:userId", requireAuth, authorizeRoles("Admin"), async (re
   if (ledTeams || memberTeams || managedProjects || createdTasks || assignedTasks) {
     return res.status(409).json({ message: "This user is referenced by teams, projects, or tasks. Deactivate the account instead, or reassign those records first." });
   }
+  const adminRecipients = await adminRecipientIds(req.user._id);
   await user.deleteOne();
+  disconnectUserSockets(user._id);
+  await createActivity({
+    type: "user.deleted",
+    message: `${user.fullName}'s account was deleted.`,
+    actor: req.user,
+    targetUsers: adminRecipients,
+  });
   return res.json({ message: "User deleted." });
 });
 
@@ -937,15 +1228,24 @@ app.post("/api/teams", requireAuth, authorizeRoles("Admin"), async (req, res, ne
   }
   const assignments = await validateTeamAssignments(leaderId, memberIds);
   if (assignments.error) return res.status(400).json({ message: assignments.error });
+  let team;
   try {
-    const team = await Team.create({ name, description, leader: assignments.leader, members: assignments.members, createdBy: req.user._id });
-    await team.populate("leader", "fullName email role isActive");
-    await team.populate("members", "fullName email role isActive");
-    return res.status(201).json({ team: publicTeam(team) });
+    team = await Team.create({ name, description, leader: assignments.leader, members: assignments.members, createdBy: req.user._id });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "A team with that name already exists." });
     return next(error);
   }
+  await createActivity({
+    type: "team.created",
+    message: `Team ${team.name} was created.`,
+    actor: req.user,
+    targetUsers: await teamAudience(team),
+    targetTeams: [team._id],
+    team: team._id,
+  });
+  await team.populate("leader", "fullName email role isActive");
+  await team.populate("members", "fullName email role isActive");
+  return res.status(201).json({ team: publicTeam(team) });
 });
 
 app.put("/api/teams/:teamId", requireAuth, authorizeRoles("Admin"), async (req, res, next) => {
@@ -965,16 +1265,38 @@ app.put("/api/teams/:teamId", requireAuth, authorizeRoles("Admin"), async (req, 
   if (removedMembers.length && await Task.exists({ team: team._id, assignedTo: { $in: removedMembers } })) {
     return res.status(409).json({ message: "Reassign tasks for removed employees before changing team membership." });
   }
+  const previous = {
+    name: team.name,
+    description: team.description,
+    leader: team.leader.toString(),
+    members: uniqueIds(team.members).sort(),
+  };
+  const previousAudience = await teamAudience(team);
   team.set({ name, description, leader: assignments.leader, members: assignments.members });
   try {
     await team.save();
-    await team.populate("leader", "fullName email role isActive");
-    await team.populate("members", "fullName email role isActive");
-    return res.json({ team: publicTeam(team) });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "A team with that name already exists." });
     return next(error);
   }
+  const changed = previous.name !== team.name
+    || previous.description !== team.description
+    || previous.leader !== team.leader.toString()
+    || previous.members.join(",") !== uniqueIds(team.members).sort().join(",");
+  if (changed) {
+    const updatedAudience = await teamAudience(team);
+    await createActivity({
+      type: "team.updated",
+      message: `Team ${team.name} was updated.`,
+      actor: req.user,
+      targetUsers: [...previousAudience, ...updatedAudience],
+      targetTeams: [team._id],
+      team: team._id,
+    });
+  }
+  await team.populate("leader", "fullName email role isActive");
+  await team.populate("members", "fullName email role isActive");
+  return res.json({ team: publicTeam(team) });
 });
 
 app.delete("/api/teams/:teamId", requireAuth, authorizeRoles("Admin"), async (req, res) => {
@@ -986,7 +1308,16 @@ app.delete("/api/teams/:teamId", requireAuth, authorizeRoles("Admin"), async (re
     Task.countDocuments({ team: team._id }),
   ]);
   if (projects || tasks) return res.status(409).json({ message: "Remove this team from its projects and tasks before deleting it." });
+  const targetUsers = await teamAudience(team);
   await team.deleteOne();
+  await createActivity({
+    type: "team.deleted",
+    message: `Team ${team.name} was deleted.`,
+    actor: req.user,
+    targetUsers,
+    targetTeams: [team._id],
+    team: team._id,
+  });
   return res.json({ message: "Team deleted." });
 });
 
@@ -1044,8 +1375,9 @@ app.post("/api/projects", requireAuth, authorizeRoles("Admin", "Manager"), async
   if (!projectStatuses.includes(status)) return res.status(400).json({ message: "Choose a valid project status." });
   const assignments = await validateProjectAssignments(managerId, teamIds, req.user);
   if (assignments.error) return res.status(assignments.status || 400).json({ message: assignments.error });
+  let project;
   try {
-    const project = await Project.create({
+    project = await Project.create({
       name,
       description,
       startDate,
@@ -1055,13 +1387,21 @@ app.post("/api/projects", requireAuth, authorizeRoles("Admin", "Manager"), async
       status,
       createdBy: req.user._id,
     });
-    await project.populate("manager", "fullName email");
-    await project.populate("teams", "name");
-    return res.status(201).json({ project: publicProject(project, { total: 0, completed: 0, percent: 0 }) });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "A project with that name already exists." });
     return next(error);
   }
+  const audience = await projectAudience(project);
+  await createActivity({
+    type: "project.created",
+    message: `Project ${project.name} was created.`,
+    actor: req.user,
+    ...audience,
+    project: project._id,
+  });
+  await project.populate("manager", "fullName email");
+  await project.populate("teams", "name");
+  return res.status(201).json({ project: publicProject(project, { total: 0, completed: 0, percent: 0 }) });
 });
 
 app.put("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res, next) => {
@@ -1091,6 +1431,16 @@ app.put("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Manage
   if (removedTeams.length && await Task.exists({ project: project._id, team: { $in: removedTeams } })) {
     return res.status(409).json({ message: "Move tasks out of removed teams before changing project membership." });
   }
+  const previous = {
+    name: project.name,
+    description: project.description,
+    startDate: project.startDate.toISOString(),
+    endDate: project.endDate?.toISOString() || "",
+    manager: project.manager.toString(),
+    teams: uniqueIds(project.teams).sort(),
+    status: project.status,
+  };
+  const previousAudience = await projectAudience(project);
   project.set({
     name,
     description,
@@ -1102,14 +1452,35 @@ app.put("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Manage
   });
   try {
     await project.save();
-    await project.populate("manager", "fullName email");
-    await project.populate("teams", "name");
-    const progress = await projectProgress([project]);
-    return res.json({ project: publicProject(project, progress.get(project._id.toString()) || { total: 0, completed: 0, percent: 0 }) });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ message: "A project with that name already exists." });
     return next(error);
   }
+  const changed = previous.name !== project.name
+    || previous.description !== project.description
+    || previous.startDate !== project.startDate.toISOString()
+    || previous.endDate !== (project.endDate?.toISOString() || "")
+    || previous.manager !== project.manager.toString()
+    || previous.teams.join(",") !== uniqueIds(project.teams).sort().join(",")
+    || previous.status !== project.status;
+  if (changed) {
+    const statusChanged = previous.status !== project.status;
+    const updatedAudience = await projectAudience(project);
+    await createActivity({
+      type: statusChanged ? "project.status_changed" : "project.updated",
+      message: statusChanged
+        ? `Project ${project.name} changed from ${previous.status} to ${project.status}.`
+        : `Project ${project.name} was updated.`,
+      actor: req.user,
+      targetUsers: [...previousAudience.targetUsers, ...updatedAudience.targetUsers],
+      targetTeams: [...previousAudience.targetTeams, ...updatedAudience.targetTeams],
+      project: project._id,
+    });
+  }
+  await project.populate("manager", "fullName email");
+  await project.populate("teams", "name");
+  const progress = await projectProgress([project]);
+  return res.json({ project: publicProject(project, progress.get(project._id.toString()) || { total: 0, completed: 0, percent: 0 }) });
 });
 
 app.delete("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res) => {
@@ -1119,7 +1490,15 @@ app.delete("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Man
   if (await Task.exists({ project: project._id })) {
     return res.status(409).json({ message: "Move or delete this project's tasks before deleting it." });
   }
+  const audience = await projectAudience(project);
   await project.deleteOne();
+  await createActivity({
+    type: "project.deleted",
+    message: `Project ${project.name} was deleted.`,
+    actor: req.user,
+    ...audience,
+    project: project._id,
+  });
   return res.json({ message: "Project deleted." });
 });
 
@@ -1241,17 +1620,77 @@ app.post("/api/tasks", requireAuth, authorizeRoles("Admin", "Manager"), reportUp
   values.assignee = relations.assignee?.fullName || "";
 
   let report;
+  let task;
   try {
     if (req.file) report = await uploadTaskReport(req.file);
-    const task = await Task.create({ ...values, owner: req.userId, ...(report ? { report } : {}) });
-    await task.populate("assignedTo", "fullName");
-    await task.populate("project", "name");
-    await task.populate("team", "name");
-    return res.status(201).json(publicTask(task));
+    task = await Task.create({ ...values, owner: req.userId, ...(report ? { report } : {}) });
   } catch (requestError) {
     if (report) await removeUploadedReport(report);
     return next(requestError);
   }
+  await createActivity({
+    type: "task.created",
+    message: `Task ${task.title} was created${task.assignee ? ` and assigned to ${task.assignee}` : ""}.`,
+    actor: req.user,
+    targetUsers: task.assignedTo ? [task.assignedTo] : [],
+    targetTeams: task.team ? [task.team] : [],
+    task: task._id,
+    project: task.project,
+    team: task.team,
+  });
+  await task.populate("assignedTo", "fullName");
+  await task.populate("project", "name");
+  await task.populate("team", "name");
+  return res.status(201).json(publicTask(task));
+});
+
+app.get("/api/tasks/:taskId/comments", requireAuth, async (req, res) => {
+  if (!validId(req.params.taskId)) return res.status(400).json({ message: "Task ID is invalid." });
+  const task = await findAccessibleTask(req.user, req.params.taskId);
+  if (!task) return res.status(404).json({ message: "Task not found." });
+  await task.populate("comments.author", "fullName");
+  return res.json({
+    items: task.comments.map((comment) => ({
+      id: comment._id.toString(),
+      message: comment.message,
+      author: comment.author
+        ? { id: comment.author._id.toString(), fullName: comment.author.fullName }
+        : { id: "", fullName: "Former user" },
+      createdAt: comment.createdAt,
+    })),
+  });
+});
+
+app.post("/api/tasks/:taskId/comments", requireAuth, async (req, res) => {
+  if (!validId(req.params.taskId)) return res.status(400).json({ message: "Task ID is invalid." });
+  const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+  if (!message || message.length > 2000) {
+    return res.status(400).json({ message: "Comment must contain 1 to 2,000 characters." });
+  }
+  const task = await findAccessibleTask(req.user, req.params.taskId);
+  if (!task) return res.status(404).json({ message: "Task not found." });
+  const audience = await taskAudience(task);
+  task.comments.push({ author: req.user._id, message });
+  await task.save();
+  const comment = task.comments[task.comments.length - 1];
+  await createActivity({
+    type: "task.comment_added",
+    message: `A comment was added to task ${task.title}.`,
+    actor: req.user,
+    ...audience,
+    task: task._id,
+    project: task.project,
+    team: task.team,
+  });
+  return res.status(201).json({
+    comment: {
+      id: comment._id.toString(),
+      message: comment.message,
+      author: { id: req.user._id.toString(), fullName: req.user.fullName },
+      createdAt: comment.createdAt,
+    },
+    commentCount: task.comments.length,
+  });
 });
 
 app.get("/api/tasks/:taskId/report", requireAuth, async (req, res) => {
@@ -1286,6 +1725,16 @@ app.put("/api/tasks/:taskId", requireAuth, taskUpdateUpload, async (req, res, ne
 
   const task = await findAccessibleTask(req.user, req.params.taskId);
   if (!task) return res.status(404).json({ message: "Task not found." });
+  const previous = {
+    assignedTo: task.assignedTo?.toString() || "",
+    title: task.title,
+    description: task.description,
+    status: task.status,
+    priority: task.priority,
+    deadline: task.deadline?.toISOString() || "",
+    project: task.project?.toString() || "",
+    team: task.team?.toString() || "",
+  };
   const relationChanges = Object.hasOwn(values, "project") || Object.hasOwn(values, "team")
     || Object.hasOwn(values, "assignedTo") && !sameId(values.assignedTo, task.assignedTo);
   const relations = await validateTaskRelations({
@@ -1303,13 +1752,49 @@ app.put("/api/tasks/:taskId", requireAuth, taskUpdateUpload, async (req, res, ne
     task.set(values);
     if (uploadedReport) task.report = uploadedReport;
     await task.save();
-    await task.populate("assignedTo", "fullName");
-    await task.populate("project", "name");
-    await task.populate("team", "name");
   } catch (requestError) {
     if (uploadedReport) await removeUploadedReport(uploadedReport);
     return next(requestError);
   }
+
+  const changedFields = [];
+  const currentAssignedTo = task.assignedTo?.toString() || "";
+  if (previous.assignedTo !== currentAssignedTo) changedFields.push("assignment");
+  if (previous.title !== task.title || previous.description !== task.description) changedFields.push("details");
+  if (previous.status !== task.status) changedFields.push(`status → ${task.status}`);
+  if (previous.priority !== task.priority) changedFields.push(`priority → ${task.priority}`);
+  if (previous.deadline !== (task.deadline?.toISOString() || "")) {
+    changedFields.push(`deadline → ${task.deadline ? task.deadline.toISOString().slice(0, 10) : "not set"}`);
+  }
+  if (previous.project !== (task.project?.toString() || "") || previous.team !== (task.team?.toString() || "")) {
+    changedFields.push("project/team");
+  }
+  if (uploadedReport) changedFields.push("report");
+  if (changedFields.length) {
+    const audience = await taskAudience(task);
+    const targetUsers = [
+      ...audience.targetUsers,
+      ...(previous.assignedTo ? [previous.assignedTo] : []),
+    ];
+    const assignmentOnly = changedFields.length === 1 && changedFields[0] === "assignment";
+    await createActivity({
+      type: assignmentOnly && currentAssignedTo ? "task.assigned" : "task.updated",
+      message: assignmentOnly
+        ? task.assignee
+          ? `Task ${task.title} was assigned to ${task.assignee}.`
+          : `Task ${task.title} was unassigned.`
+        : `Task ${task.title} was updated (${changedFields.join(", ")}).`,
+      actor: req.user,
+      targetUsers,
+      targetTeams: audience.targetTeams,
+      task: task._id,
+      project: task.project,
+      team: task.team,
+    });
+  }
+  await task.populate("assignedTo", "fullName");
+  await task.populate("project", "name");
+  await task.populate("team", "name");
 
   let warning;
   if (uploadedReport && previousReport) {
@@ -1327,8 +1812,18 @@ app.delete("/api/tasks/:taskId", requireAuth, authorizeRoles("Admin", "Manager")
   if (!validId(req.params.taskId)) return res.status(400).json({ message: "Task ID is invalid." });
   const task = await findAccessibleTask(req.user, req.params.taskId);
   if (!task) return res.status(404).json({ message: "Task not found." });
+  const audience = await taskAudience(task);
   const report = task.report ? task.report.toObject() : null;
   await task.deleteOne();
+  await createActivity({
+    type: "task.deleted",
+    message: `Task ${task.title} was deleted.`,
+    actor: req.user,
+    ...audience,
+    task: task._id,
+    project: task.project,
+    team: task.team,
+  });
 
   let warning;
   if (report) {
@@ -1382,7 +1877,7 @@ try {
     }
   }
   console.info(`MongoDB connected: ${mongoose.connection.name}`);
-  app.listen(port, "127.0.0.1", () => {
+  httpServer.listen(port, "127.0.0.1", () => {
     console.info(`API listening at http://127.0.0.1:${port}`);
   });
 } catch (error) {

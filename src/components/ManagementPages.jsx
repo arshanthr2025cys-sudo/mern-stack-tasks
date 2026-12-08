@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FolderKanban,
   ListTodo,
+  MessageCircle,
   Pencil,
   Plus,
   Search,
@@ -28,11 +29,13 @@ import {
   deleteTeam,
   deleteUser,
   getDashboard,
+  getTaskComments,
   getProjects,
   getTaskReportUrl,
   getTasks,
   getTeams,
   getUsers,
+  addTaskComment,
   summarizeTaskDescription,
   updateProject,
   updateTask,
@@ -46,6 +49,7 @@ import {
   teamSchema,
   updateUserSchema,
 } from "../lib/managementSchemas.js";
+import { ActivityFeed } from "./RealtimeActivity.jsx";
 
 const pageSize = 10;
 const taskStatuses = ["Pending", "In Progress", "In Review", "Completed"];
@@ -144,7 +148,7 @@ function MetricCard({ label, value, icon: Icon, tone = "brand" }) {
   );
 }
 
-export function DashboardPage({ user }) {
+export function DashboardPage({ user, activities = [], activitiesLoading = false, isLive = false }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -221,6 +225,9 @@ export function DashboardPage({ user }) {
                 </div>
               ) : <p className="py-8 text-center text-sm text-slate-500">No projects are available in your view yet.</p>}
             </section>
+          </div>
+          <div className="mt-6">
+            <ActivityFeed activities={activities} isLoading={activitiesLoading} isConnected={isLive} />
           </div>
         </>
       )}
@@ -817,6 +824,73 @@ function TaskReportLink({ task }) {
   );
 }
 
+function TaskCommentsDialog({ task, onClose, onCommentAdded }) {
+  const [comments, setComments] = useState([]);
+  const [message, setMessage] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    getTaskComments(task.id)
+      .then((result) => {
+        if (active) setComments(result.items);
+      })
+      .catch((requestError) => {
+        if (active) setError(requestError.message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [task.id]);
+
+  async function submitComment(event) {
+    event.preventDefault();
+    const cleanMessage = message.trim();
+    if (!cleanMessage) {
+      setError("Enter a comment before posting.");
+      return;
+    }
+    setError("");
+    setSubmitting(true);
+    try {
+      const result = await addTaskComment(task.id, cleanMessage);
+      setComments((current) => [...current, result.comment]);
+      setMessage("");
+      onCommentAdded(result.commentCount);
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Modal title={`Comments · ${task.title}`} onClose={onClose}>
+      <Alert>{error}</Alert>
+      <div className="max-h-80 space-y-3 overflow-y-auto rounded-xl border border-slate-100 bg-slate-50 p-3">
+        {loading ? <p className="py-6 text-center text-sm text-slate-500" role="status">Loading comments…</p> : comments.length ? comments.map((comment) => (
+          <article key={comment.id} className="rounded-lg bg-white p-3">
+            <div className="flex items-center justify-between gap-3"><p className="text-xs font-semibold text-slate-700">{comment.author.fullName}</p><time className="text-[11px] text-slate-400">{new Date(comment.createdAt).toLocaleString()}</time></div>
+            <p className="mt-2 whitespace-pre-wrap break-words text-sm text-slate-600">{comment.message}</p>
+          </article>
+        )) : <p className="py-6 text-center text-sm text-slate-500">No comments yet. Start the conversation.</p>}
+      </div>
+      <form className="mt-4 space-y-3" onSubmit={(event) => void submitComment(event)}>
+        <label className={labelClass} htmlFor="task-comment">Add a comment
+          <textarea id="task-comment" className={fieldClass} rows={3} maxLength={2000} value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Share an update with the task team…" />
+        </label>
+        <div className="flex justify-end gap-3">
+          <button type="button" className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-600" onClick={onClose}>Close</button>
+          <button type="submit" disabled={submitting || !message.trim()} className="rounded-xl bg-brand-700 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{submitting ? "Posting…" : "Post comment"}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 export function TasksPage({ user }) {
   const [items, setItems] = useState([]);
   const [employees, setEmployees] = useState([]);
@@ -833,6 +907,7 @@ export function TasksPage({ user }) {
   const [notice, setNotice] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingTask, setEditingTask] = useState(null);
+  const [commentTask, setCommentTask] = useState(null);
   const [reportFile, setReportFile] = useState(null);
   const [statusUpdatingId, setStatusUpdatingId] = useState("");
   const form = useForm({
@@ -1005,6 +1080,7 @@ export function TasksPage({ user }) {
                   {user.role === "Employee" ? (
                     <select className={fieldClass + " mt-0 w-auto min-w-36"} value={task.status} disabled={statusUpdatingId === task.id} onChange={(event) => void changeStatus(task, event.target.value)} aria-label={`Update status for ${task.title}`}>{taskStatuses.map((status) => <option key={status}>{status}</option>)}</select>
                   ) : <span className="rounded-full bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-800">{task.status}</span>}
+                  <button type="button" onClick={() => setCommentTask(task)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50" aria-label={`Comments for ${task.title}`}><MessageCircle size={13} className="mr-1 inline" /> Comments {task.commentCount || 0}</button>
                   {canManage && <button type="button" onClick={() => openForm(task)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"><Pencil size={13} className="mr-1 inline" /> Edit</button>}
                   {canManage && <button type="button" onClick={() => void removeTask(task)} className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"><Trash2 size={13} className="mr-1 inline" /> Delete</button>}
                 </div>
@@ -1056,6 +1132,16 @@ export function TasksPage({ user }) {
             </div>
           </form>
         </Modal>
+      )}
+      {commentTask && (
+        <TaskCommentsDialog
+          task={commentTask}
+          onClose={() => setCommentTask(null)}
+          onCommentAdded={(commentCount) => {
+            setItems((current) => current.map((item) => item.id === commentTask.id ? { ...item, commentCount } : item));
+            setCommentTask((current) => current ? { ...current, commentCount } : current);
+          }}
+        />
       )}
     </>
   );

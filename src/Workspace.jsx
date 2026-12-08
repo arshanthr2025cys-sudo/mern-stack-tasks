@@ -13,6 +13,7 @@ import {
   TeamsPage,
   UsersPage,
 } from "./components/ManagementPages.jsx";
+import { NotificationBell, useRealtimeActivity } from "./components/RealtimeActivity.jsx";
 
 const navigation = [
   { to: "/workspace/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -28,6 +29,7 @@ export default function Workspace() {
   const [error, setError] = useState("");
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const navigate = useNavigate();
+  const realtime = useRealtimeActivity(user);
 
   useEffect(() => {
     let active = true;
@@ -55,6 +57,7 @@ export default function Workspace() {
     setIsLoggingOut(true);
     try {
       await logoutUser();
+      realtime.disconnect();
       clearSession();
       navigate("/login", { replace: true });
     } catch (requestError) {
@@ -95,6 +98,12 @@ export default function Workspace() {
             ))}
           </nav>
           <div className="flex items-center gap-3">
+            <NotificationBell
+              notifications={realtime.notifications}
+              unreadCount={realtime.unreadCount}
+              onRead={realtime.markRead}
+              onReadAll={realtime.markAllRead}
+            />
             <div className="hidden text-right sm:block"><p className="text-sm font-semibold text-slate-700">{user.fullName}</p><p className="text-[11px] font-medium text-slate-400">{user.role}</p></div>
             <button type="button" onClick={() => void handleLogout()} disabled={isLoggingOut} className="inline-flex items-center gap-2 rounded-xl border border-slate-200 px-3.5 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50">
               <LogOut size={15} />{isLoggingOut ? "Signing out…" : "Log out"}
@@ -103,10 +112,10 @@ export default function Workspace() {
         </div>
       </header>
       <main className="mx-auto max-w-7xl px-5 py-8 sm:px-8 sm:py-10">
-        {error && <p className="mb-5 rounded-xl border border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error}</p>}
+        {(error || realtime.error) && <p className="mb-5 rounded-xl border border-rose-100 bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">{error || realtime.error}</p>}
         <Routes>
           <Route index element={<Navigate to="dashboard" replace />} />
-          <Route path="dashboard" element={<DashboardPage user={user} />} />
+          <Route path="dashboard" element={<DashboardPage user={user} activities={realtime.activities} activitiesLoading={realtime.isLoading} isLive={realtime.isConnected} />} />
           <Route path="users" element={user.role === "Admin" ? <UsersPage user={user} /> : <Navigate to="/workspace/dashboard" replace />} />
           <Route path="teams" element={<TeamsPage user={user} />} />
           <Route path="projects" element={<ProjectsPage user={user} />} />
