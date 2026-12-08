@@ -1,25 +1,28 @@
+import axios from "axios";
+
 const LEGACY_TOKEN_KEY = "pulseworks.auth.token";
 const LEGACY_USER_KEY = "pulseworks.auth.user";
 
-async function request(path, { method = "GET", body } = {}) {
-  const headers = { Accept: "application/json" };
-  const isFormData = body instanceof FormData;
-  if (body !== undefined && !isFormData) headers["Content-Type"] = "application/json";
+const api = axios.create({
+  baseURL: "/api",
+  withCredentials: true,
+  headers: { Accept: "application/json" },
+});
 
-  const response = await fetch(`/api${path}`, {
-    method,
-    headers,
-    credentials: "same-origin",
-    body: body === undefined ? undefined : isFormData ? body : JSON.stringify(body),
-  });
-  const data = await response.json();
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const requestError = new Error(
+      error.response?.data?.message || error.message || "The request could not be completed.",
+    );
+    requestError.status = error.response?.status;
+    return Promise.reject(requestError);
+  },
+);
 
-  if (!response.ok) {
-    const error = new Error(data.message || "The request could not be completed.");
-    error.status = response.status;
-    throw error;
-  }
-  return data;
+async function request(path, { method = "GET", body, params } = {}) {
+  const response = await api.request({ url: path, method, data: body, params });
+  return response.data;
 }
 
 export function clearSession() {
@@ -48,25 +51,12 @@ export async function loginUser(credentials) {
   return result.user;
 }
 
-export function getTasks() {
-  return request("/tasks");
+export function getDashboard() {
+  return request("/dashboard");
 }
 
-export function summarizeTaskDescription(description) {
-  return request("/tasks/summarize", {
-    method: "POST",
-    body: { description },
-  });
-}
-
-function taskRequestBody(task, report) {
-  if (!report) return task;
-  const body = new FormData();
-  for (const [field, value] of Object.entries(task)) {
-    body.append(field, String(value));
-  }
-  body.append("report", report);
-  return body;
+export function getTasks(params = {}) {
+  return request("/tasks", { params });
 }
 
 export function createTask(task, report) {
@@ -84,15 +74,78 @@ export function deleteTask(taskId) {
   return request(`/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
 }
 
-export function getUsers() {
-  return request("/users");
+export function getUsers(params = {}) {
+  return request("/users", { params });
+}
+
+export function createUser(user) {
+  return request("/users", { method: "POST", body: user });
+}
+
+export function updateUser(userId, user) {
+  return request(`/users/${encodeURIComponent(userId)}`, { method: "PUT", body: user });
+}
+
+export function deleteUser(userId) {
+  return request(`/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
 }
 
 export function updateUserRole(userId, role) {
-  return request(`/users/${encodeURIComponent(userId)}/role`, {
-    method: "PATCH",
-    body: { role },
-  });
+  return request(`/users/${encodeURIComponent(userId)}/role`, { method: "PATCH", body: { role } });
+}
+
+export function getTeams(params = {}) {
+  return request("/teams", { params });
+}
+
+export function getTeam(teamId) {
+  return request(`/teams/${encodeURIComponent(teamId)}`);
+}
+
+export function createTeam(team) {
+  return request("/teams", { method: "POST", body: team });
+}
+
+export function updateTeam(teamId, team) {
+  return request(`/teams/${encodeURIComponent(teamId)}`, { method: "PUT", body: team });
+}
+
+export function deleteTeam(teamId) {
+  return request(`/teams/${encodeURIComponent(teamId)}`, { method: "DELETE" });
+}
+
+export function getProjects(params = {}) {
+  return request("/projects", { params });
+}
+
+export function getProject(projectId) {
+  return request(`/projects/${encodeURIComponent(projectId)}`);
+}
+
+export function createProject(project) {
+  return request("/projects", { method: "POST", body: project });
+}
+
+export function updateProject(projectId, project) {
+  return request(`/projects/${encodeURIComponent(projectId)}`, { method: "PUT", body: project });
+}
+
+export function deleteProject(projectId) {
+  return request(`/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+}
+
+export function summarizeTaskDescription(description) {
+  return request("/tasks/summarize", { method: "POST", body: { description } });
+}
+
+function taskRequestBody(task, report) {
+  if (!report) return task;
+  const body = new FormData();
+  for (const [field, value] of Object.entries(task)) {
+    body.append(field, String(value));
+  }
+  body.append("report", report);
+  return body;
 }
 
 export function getTaskReportUrl(taskId) {

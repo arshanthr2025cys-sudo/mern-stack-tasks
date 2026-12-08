@@ -1,0 +1,498 @@
+{
+  "info": {
+    "name": "PulseWorks Task 15 - Management and RBAC",
+    "description": "Set credentials for an existing Admin and fresh Manager/Employee accounts, then run in order. Creates and cleans up a test team, project, task, and users.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080/api" },
+    { "key": "noCookieBaseUrl", "value": "http://127.0.0.1:8080/api" },
+    { "key": "adminEmail", "value": "" },
+    { "key": "adminPassword", "value": "" },
+    { "key": "managerEmail", "value": "" },
+    { "key": "managerPassword", "value": "Task15-Test-Manager-1!" },
+    { "key": "employeeEmail", "value": "" },
+    { "key": "employeePassword", "value": "Task15-Test-Employee-1!" },
+    { "key": "adminCookie", "value": "" },
+    { "key": "managerCookie", "value": "" },
+    { "key": "employeeCookie", "value": "" },
+    { "key": "managerId", "value": "" },
+    { "key": "employeeId", "value": "" },
+    { "key": "teamId", "value": "" },
+    { "key": "projectId", "value": "" },
+    { "key": "taskId", "value": "" },
+    { "key": "teamName", "value": "" },
+    { "key": "projectName", "value": "" },
+    { "key": "taskTitle", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Auth - missing cookie is unauthorized",
+      "request": {
+        "method": "GET",
+        "url": "{{noCookieBaseUrl}}/auth/me"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Missing cookie returns 401', function () { pm.response.to.have.status(401); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - Admin login",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"{{adminEmail}}\",\"password\":\"{{adminPassword}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin login succeeds', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().user.role).to.eql('Admin'); });",
+              "const cookie = pm.response.headers.get('Set-Cookie') || '';",
+              "pm.test('JWT cookie is HttpOnly and SameSite=Lax', function () { pm.expect(cookie).to.include('HttpOnly'); pm.expect(cookie).to.include('SameSite=Lax'); });",
+              "pm.test('JWT is not returned in JSON', function () { pm.expect(pm.response.json()).not.to.have.property('token'); });",
+              "pm.collectionVariables.set('adminCookie', cookie.split(';')[0]);",
+              "const suffix = Date.now();",
+              "pm.collectionVariables.set('teamName', 'Task 15 Team ' + suffix);",
+              "pm.collectionVariables.set('projectName', 'Task 15 Project ' + suffix);",
+              "pm.collectionVariables.set('taskTitle', 'Task 15 Work ' + suffix);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - create Manager",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{adminCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"fullName\":\"Task 15 Manager\",\"email\":\"{{managerEmail}}\",\"password\":\"{{managerPassword}}\",\"role\":\"Manager\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/users"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin creates a Manager', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().user.role).to.eql('Manager'); });",
+              "pm.collectionVariables.set('managerId', pm.response.json().user.id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Users - create Employee",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{adminCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"fullName\":\"Task 15 Employee\",\"email\":\"{{employeeEmail}}\",\"password\":\"{{employeePassword}}\",\"role\":\"Employee\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/users"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin creates an Employee', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().user.role).to.eql('Employee'); });",
+              "pm.collectionVariables.set('employeeId', pm.response.json().user.id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Teams - create team",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{adminCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"name\":\"{{teamName}}\",\"description\":\"Task 15 integration test\",\"leaderId\":\"{{managerId}}\",\"memberIds\":[\"{{employeeId}}\"]}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/teams"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin creates a team', function () { pm.response.to.have.status(201); });",
+              "pm.collectionVariables.set('teamId', pm.response.json().team.id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Projects - create project",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{adminCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"name\":\"{{projectName}}\",\"description\":\"Task 15 integration test\",\"startDate\":\"2026-01-01\",\"endDate\":\"\",\"managerId\":\"{{managerId}}\",\"teamIds\":[\"{{teamId}}\"],\"status\":\"Active\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/projects"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin creates a project', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().project.status).to.eql('Active'); });",
+              "pm.collectionVariables.set('projectId', pm.response.json().project.id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Tasks - create assigned task",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{adminCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"title\":\"{{taskTitle}}\",\"description\":\"Task 15 role access test\",\"assignedTo\":\"{{employeeId}}\",\"projectId\":\"{{projectId}}\",\"teamId\":\"{{teamId}}\",\"deadline\":\"\",\"priority\":\"High\",\"status\":\"Pending\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Admin creates an assigned task', function () { pm.response.to.have.status(201); pm.expect(pm.response.json().status).to.eql('Pending'); });",
+              "pm.collectionVariables.set('taskId', pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - Manager login",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"{{managerEmail}}\",\"password\":\"{{managerPassword}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Manager login succeeds', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().user.role).to.eql('Manager'); });",
+              "pm.collectionVariables.set('managerCookie', (pm.response.headers.get('Set-Cookie') || '').split(';')[0]);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Manager - team employees and assigned project task are visible",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Cookie", "value": "{{managerCookie}}" }],
+        "url": "{{baseUrl}}/tasks?limit=100"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const result = pm.response.json();",
+              "pm.test('Manager sees the task in their project scope', function () { pm.response.to.have.status(200); pm.expect(result.items.some(function (task) { return task.id === pm.collectionVariables.get('taskId'); })).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Manager - relevant team employees are visible",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Cookie", "value": "{{managerCookie}}" }],
+        "url": "{{baseUrl}}/users?role=Employee&limit=100"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const result = pm.response.json();",
+              "pm.test('Manager sees employees in teams they lead', function () { pm.response.to.have.status(200); pm.expect(result.items.some(function (user) { return user.id === pm.collectionVariables.get('employeeId'); })).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Auth - Employee login",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"email\":\"{{employeeEmail}}\",\"password\":\"{{employeePassword}}\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/auth/login"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee login succeeds', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().user.role).to.eql('Employee'); });",
+              "pm.collectionVariables.set('employeeCookie', (pm.response.headers.get('Set-Cookie') || '').split(';')[0]);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Employee - sees only assigned tasks",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Cookie", "value": "{{employeeCookie}}" }],
+        "url": "{{baseUrl}}/tasks?limit=100"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const result = pm.response.json();",
+              "pm.test('Employee sees only the assigned task', function () { pm.response.to.have.status(200); pm.expect(result.items.length).to.eql(1); pm.expect(result.items[0].id).to.eql(pm.collectionVariables.get('taskId')); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Employee - updates assigned task status",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{employeeCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"status\":\"In Progress\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks/{{taskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee can update task status', function () { pm.response.to.have.status(200); pm.expect(pm.response.json().status).to.eql('In Progress'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Employee - cannot edit task details",
+      "request": {
+        "method": "PUT",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" },
+          { "key": "Cookie", "value": "{{employeeCookie}}" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\"title\":\"Unauthorized edit\"}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{baseUrl}}/tasks/{{taskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee cannot edit task details', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Employee - cannot manage users",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Cookie", "value": "{{employeeCookie}}" }],
+        "url": "{{baseUrl}}/users?limit=10"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Employee user listing is forbidden', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Manager - remove test task",
+      "request": {
+        "method": "DELETE",
+        "header": [{ "key": "Cookie", "value": "{{managerCookie}}" }],
+        "url": "{{baseUrl}}/tasks/{{taskId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Manager can remove a task in their scope', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin - remove test project",
+      "request": {
+        "method": "DELETE",
+        "header": [{ "key": "Cookie", "value": "{{adminCookie}}" }],
+        "url": "{{baseUrl}}/projects/{{projectId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Test project is removed', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin - remove test team",
+      "request": {
+        "method": "DELETE",
+        "header": [{ "key": "Cookie", "value": "{{adminCookie}}" }],
+        "url": "{{baseUrl}}/teams/{{teamId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Test team is removed', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin - remove test Employee",
+      "request": {
+        "method": "DELETE",
+        "header": [{ "key": "Cookie", "value": "{{adminCookie}}" }],
+        "url": "{{baseUrl}}/users/{{employeeId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Test Employee is removed', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Admin - remove test Manager",
+      "request": {
+        "method": "DELETE",
+        "header": [{ "key": "Cookie", "value": "{{adminCookie}}" }],
+        "url": "{{baseUrl}}/users/{{managerId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('Test Manager is removed', function () { pm.response.to.have.status(200); });"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

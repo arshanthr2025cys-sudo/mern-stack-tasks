@@ -9,12 +9,16 @@ import jwt from "jsonwebtoken";
 import multer from "multer";
 import { fileTypeFromBuffer } from "file-type";
 import { v2 as cloudinary } from "cloudinary";
+import rateLimit from "express-rate-limit";
 
 const app = express();
 const port = Number(process.env.API_PORT || 3001);
 const mongoUri = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/pulseworks";
 const jwtSecret = process.env.JWT_SECRET || randomBytes(32).toString("hex");
 const authCookieName = "pulseworks_token";
+const userRoles = ["Admin", "Manager", "Employee"];
+const taskStatuses = ["Pending", "In Progress", "In Review", "Completed"];
+const projectStatuses = ["Planning", "Active", "On Hold", "Completed"];
 const authCookieBaseOptions = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
@@ -47,6 +51,22 @@ if (!process.env.JWT_SECRET) {
 app.use(express.json({ limit: "32kb" }));
 app.use(cookieParser());
 
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { message: "Too many sign-in attempts. Try again in 15 minutes." },
+});
+const managementRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 300,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { message: "Too many requests. Try again in 15 minutes." },
+});
+app.use(["/api/users", "/api/teams", "/api/projects", "/api/tasks", "/api/dashboard"], managementRateLimiter);
+
 const reportUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024, files: 1 },
@@ -66,7 +86,8 @@ const userSchema = new mongoose.Schema(
     fullName: { type: String, required: true, trim: true, maxlength: 120 },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 254 },
     passwordHash: { type: String, required: true, select: false },
-    role: { type: String, enum: ["Admin", "Manager", "Employee"], default: "Employee", required: true },
+    role: { type: String, enum: userRoles, default: "Employee", required: true },
+    isActive: { type: Boolean, default: true, required: true, index: true },
   },
   { timestamps: true },
 );
@@ -88,19 +109,50 @@ const taskSchema = new mongoose.Schema(
   {
     owner: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
     assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null, index: true },
+    project: { type: mongoose.Schema.Types.ObjectId, ref: "Project", default: null, index: true },
+    team: { type: mongoose.Schema.Types.ObjectId, ref: "Team", default: null, index: true },
     title: { type: String, required: true, trim: true, minlength: 3, maxlength: 160 },
     description: { type: String, default: "", trim: true, maxlength: 4000 },
     assignee: { type: String, default: "", trim: true, maxlength: 120 },
     deadline: { type: Date, default: null },
     priority: { type: String, enum: ["Low", "Medium", "High"], default: "Medium" },
-    status: { type: String, enum: ["Open", "In Progress", "Completed"], default: "Open" },
+    status: { type: String, enum: taskStatuses, default: "Pending", index: true },
     report: { type: reportSchema, default: undefined },
   },
   { timestamps: true },
 );
 
+const teamSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, minlength: 2, maxlength: 120 },
+    description: { type: String, default: "", trim: true, maxlength: 1200 },
+    leader: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    members: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+  },
+  { timestamps: true },
+);
+teamSchema.index({ name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
+
+const projectSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, minlength: 2, maxlength: 160 },
+    description: { type: String, default: "", trim: true, maxlength: 4000 },
+    startDate: { type: Date, required: true },
+    endDate: { type: Date, default: null },
+    manager: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    teams: [{ type: mongoose.Schema.Types.ObjectId, ref: "Team" }],
+    status: { type: String, enum: projectStatuses, default: "Planning", index: true },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+  },
+  { timestamps: true },
+);
+projectSchema.index({ name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
+
 const User = mongoose.model("User", userSchema);
 const Task = mongoose.model("Task", taskSchema);
+const Team = mongoose.model("Team", teamSchema);
+const Project = mongoose.model("Project", projectSchema);
 
 function publicUser(user) {
   return {
@@ -108,17 +160,71 @@ function publicUser(user) {
     fullName: user.fullName,
     email: user.email,
     role: user.role || "Employee",
+    isActive: user.isActive !== false,
     createdAt: user.createdAt,
   };
 }
 
+function publicTeam(team) {
+  const serializeMember = (member) => {
+    if (!member) return null;
+    if (member.fullName) return publicUser(member);
+    return member._id ? member._id.toString() : member.toString();
+  };
+  return {
+    id: team._id.toString(),
+    name: team.name,
+    description: team.description,
+    leader: serializeMember(team.leader),
+    members: team.members.map(serializeMember).filter(Boolean),
+    createdAt: team.createdAt,
+    updatedAt: team.updatedAt,
+  };
+}
+
+function publicProject(project, progress = null) {
+  const serializeReference = (value) => {
+    if (!value) return null;
+    if (value.name || value.fullName) {
+      return {
+        id: value._id.toString(),
+        name: value.name || value.fullName,
+        ...(value.email ? { email: value.email } : {}),
+      };
+    }
+    return value._id ? value._id.toString() : value.toString();
+  };
+  return {
+    id: project._id.toString(),
+    name: project.name,
+    description: project.description,
+    startDate: project.startDate.toISOString().slice(0, 10),
+    endDate: project.endDate ? project.endDate.toISOString().slice(0, 10) : "",
+    manager: serializeReference(project.manager),
+    teams: project.teams.map(serializeReference),
+    status: project.status,
+    progress,
+    createdAt: project.createdAt,
+    updatedAt: project.updatedAt,
+  };
+}
+
 function publicTask(task) {
+  const referenceId = (value) => {
+    if (!value) return "";
+    return value._id ? value._id.toString() : value.toString();
+  };
+  const assignedUser = task.assignedTo && task.assignedTo.fullName ? task.assignedTo : null;
   return {
     id: task._id.toString(),
     title: task.title,
     description: task.description,
-    assignedTo: task.assignedTo ? task.assignedTo.toString() : "",
-    assignee: task.assignee,
+    assignedTo: referenceId(task.assignedTo),
+    assignee: task.assignee || assignedUser?.fullName || "",
+    projectId: referenceId(task.project),
+    projectName: task.project?.name || "",
+    teamId: referenceId(task.team),
+    teamName: task.team?.name || "",
     deadline: task.deadline ? task.deadline.toISOString().slice(0, 10) : "",
     priority: task.priority || "Medium",
     status: task.status,
@@ -165,6 +271,10 @@ async function requireAuth(req, res, next) {
       clearAuthCookie(res);
       return res.status(401).json({ message: "Your account is no longer available. Please sign in again." });
     }
+    if (user.isActive === false) {
+      clearAuthCookie(res);
+      return res.status(403).json({ message: "This account is inactive. Contact an administrator." });
+    }
     req.user = user;
     req.userId = user._id.toString();
     return next();
@@ -186,32 +296,102 @@ function authorizeRoles(...roles) {
   };
 }
 
-function taskScopeForUser(user) {
+async function taskScopeForUser(user) {
   if (user.role === "Admin") return {};
   if (user.role === "Manager") {
-    return { $or: [{ owner: user._id }, { assignedTo: user._id }] };
+    const managedProjects = await Project.find({ manager: user._id }).distinct("_id");
+    return { $or: [{ owner: user._id }, { assignedTo: user._id }, { project: { $in: managedProjects } }] };
   }
   return { assignedTo: user._id };
 }
 
-function findAccessibleTask(user, taskId) {
-  return Task.findOne({ _id: taskId, ...taskScopeForUser(user) });
+async function findAccessibleTask(user, taskId) {
+  return Task.findOne({ _id: taskId, ...(await taskScopeForUser(user)) });
 }
 
-async function applyTaskAssignee(values, user) {
-  if (!Object.hasOwn(values, "assignedTo")) return null;
-  if (!values.assignedTo) {
-    values.assignee = "";
-    return null;
-  }
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
-  const assignee = await User.findById(values.assignedTo, "fullName role").lean();
-  if (!assignee) return { status: 400, message: "Choose an existing team member to assign this task to." };
-  if (user.role === "Manager" && assignee.role !== "Employee") {
-    return { status: 403, message: "Managers can assign tasks only to employees." };
+function getPagination(query) {
+  const parsedPage = Number.parseInt(query.page, 10);
+  const parsedLimit = Number.parseInt(query.limit, 10);
+  const page = Number.isFinite(parsedPage) ? Math.max(1, parsedPage) : 1;
+  const limit = Number.isFinite(parsedLimit) ? Math.min(100, Math.max(1, parsedLimit)) : 20;
+  return { page, limit, skip: (page - 1) * limit };
+}
+
+function paginationResult(page, limit, total) {
+  return { page, limit, total, totalPages: Math.ceil(total / limit) };
+}
+
+function combineFilters(...filters) {
+  const clauses = filters.filter((filter) => filter && Object.keys(filter).length);
+  if (clauses.length < 2) return clauses[0] || {};
+  return { $and: clauses };
+}
+
+function validId(value) {
+  return typeof value === "string" && mongoose.isValidObjectId(value);
+}
+
+function dateValue(value) {
+  if (!value) return null;
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? undefined : date;
+}
+
+function sameId(left, right) {
+  return Boolean(left && right && left.toString() === right.toString());
+}
+
+async function validateTaskRelations(values, user, { requireAssignmentScope = false } = {}) {
+  let project = null;
+  let team = null;
+  let assignee = null;
+  if (values.project) {
+    project = await Project.findById(values.project);
+    if (!project) return { status: 400, message: "Choose an existing project." };
+    if (user.role === "Manager" && !sameId(project.manager, user._id)) {
+      return { status: 403, message: "Managers can manage tasks only in their own projects." };
+    }
   }
-  values.assignee = assignee.fullName;
-  return null;
+  if (values.team) {
+    team = await Team.findById(values.team);
+    if (!team) return { status: 400, message: "Choose an existing team." };
+    if (user.role === "Manager" && !sameId(team.leader, user._id) && !sameId(project?.manager, user._id)) {
+      return { status: 403, message: "Managers can manage tasks only in teams they lead or their projects." };
+    }
+  }
+  if (project && team && project.teams.length > 0 && !project.teams.some((teamId) => sameId(teamId, team._id))) {
+    return { status: 400, message: "The selected team is not assigned to this project." };
+  }
+  if (project && project.teams.length > 0 && !team && values.assignedTo) {
+    const employeeTeams = await Team.find({
+      _id: { $in: project.teams },
+      members: values.assignedTo,
+    }).select("_id");
+    if (!employeeTeams.length) {
+      return { status: 400, message: "Choose a team the assigned employee belongs to." };
+    }
+  }
+  if (values.assignedTo) {
+    if (requireAssignmentScope && !project && !team) {
+      return { status: 400, message: "Choose a project or team before assigning this task." };
+    }
+    assignee = await User.findById(values.assignedTo, "fullName role isActive").lean();
+    if (!assignee || assignee.isActive === false) {
+      return { status: 400, message: "Choose an active employee to assign this task to." };
+    }
+    if (assignee.role !== "Employee") {
+      return { status: 400, message: "Tasks can be assigned only to employees." };
+    }
+    if (team && !team.members.some((memberId) => sameId(memberId, assignee._id))) {
+      return { status: 400, message: "The assigned employee must belong to the selected team." };
+    }
+  }
+  return { assignee };
 }
 
 function taskUpdateUpload(req, res, next) {
@@ -230,57 +410,146 @@ function validateTaskInput(body, { partial = false } = {}) {
   }
 
   const values = {};
-  const fields = ["title", "description", "assignee", "assignedTo", "deadline", "priority", "status"];
+  const fields = ["title", "description", "assignedTo", "projectId", "teamId", "deadline", "priority", "status"];
   for (const field of fields) {
     if (partial) {
-      if (Object.hasOwn(body, field)) values[field] = body[field];
+      if (Object.hasOwn(body, field)) {
+        const target = field === "projectId" ? "project" : field === "teamId" ? "team" : field;
+        values[target] = body[field];
+      }
     } else {
-      values[field] = Object.hasOwn(body, field)
+      const target = field === "projectId" ? "project" : field === "teamId" ? "team" : field;
+      values[target] = Object.hasOwn(body, field)
         ? body[field]
-        : ({ description: "", assignee: "", assignedTo: "", deadline: "", priority: "Medium", status: "Open" })[field];
+        : ({
+          description: "",
+          assignedTo: "",
+          project: "",
+          team: "",
+          deadline: "",
+          priority: "Medium",
+          status: "Pending",
+        })[target];
     }
   }
 
+  for (const field of ["project", "team", "assignedTo"]) {
+    if (!Object.hasOwn(values, field)) continue;
+    if (values[field] === "" || values[field] === null) {
+      values[field] = null;
+    } else if (typeof values[field] !== "string" || !mongoose.isValidObjectId(values[field])) {
+      return { error: `Choose a valid ${field === "assignedTo" ? "employee" : field}.` };
+    } else {
+      values[field] = new mongoose.Types.ObjectId(values[field]);
+    }
+  }
   if (Object.hasOwn(values, "title") && (typeof values.title !== "string" || values.title.trim().length < 3 || values.title.trim().length > 160)) {
     return { error: "Task title must be between 3 and 160 characters." };
   }
   if (Object.hasOwn(values, "description") && (typeof values.description !== "string" || values.description.length > 4000)) {
     return { error: "Task description must be 4,000 characters or fewer." };
   }
-  if (Object.hasOwn(values, "assignee") && (typeof values.assignee !== "string" || values.assignee.length > 120)) {
-    return { error: "Assignee must be 120 characters or fewer." };
-  }
-  if (Object.hasOwn(values, "assignedTo")) {
-    if (values.assignedTo === "" || values.assignedTo === null) {
-      values.assignedTo = null;
-    } else if (typeof values.assignedTo !== "string" || !mongoose.isValidObjectId(values.assignedTo)) {
-      return { error: "Choose a valid team member to assign this task to." };
-    }
-  }
   if (Object.hasOwn(values, "deadline")) {
-    if (values.deadline === "") {
-      values.deadline = null;
-    } else if (typeof values.deadline !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(values.deadline)) {
-      return { error: "Choose a valid task deadline." };
-    } else {
-      const parsedDate = new Date(`${values.deadline}T00:00:00.000Z`);
-      if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== values.deadline) {
-        return { error: "Choose a valid task deadline." };
-      }
-      values.deadline = parsedDate;
-    }
+    const parsedDate = dateValue(values.deadline);
+    if (values.deadline && !parsedDate) return { error: "Choose a valid task deadline." };
+    values.deadline = parsedDate;
   }
   if (Object.hasOwn(values, "priority") && !["Low", "Medium", "High"].includes(values.priority)) {
     return { error: "Choose a valid task priority." };
   }
-  if (Object.hasOwn(values, "status") && !["Open", "In Progress", "Completed"].includes(values.status)) {
+  if (Object.hasOwn(values, "status") && !taskStatuses.includes(values.status)) {
     return { error: "Choose a valid task status." };
   }
 
-  for (const field of ["title", "description", "assignee"]) {
+  for (const field of ["title", "description"]) {
     if (typeof values[field] === "string") values[field] = values[field].trim();
   }
   return { values };
+}
+
+async function teamScopeForUser(user) {
+  if (user.role === "Admin") return {};
+  return user.role === "Manager" ? { leader: user._id } : { members: user._id };
+}
+
+async function projectScopeForUser(user) {
+  if (user.role === "Admin") return {};
+  if (user.role === "Manager") return { manager: user._id };
+  const teamIds = await Team.find({ members: user._id }).distinct("_id");
+  const assignedProjectIds = await Task.find({
+    assignedTo: user._id,
+    project: { $ne: null },
+  }).distinct("project");
+  return {
+    $or: [
+      { teams: { $in: teamIds } },
+      { _id: { $in: assignedProjectIds } },
+    ],
+  };
+}
+
+async function validateTeamAssignments(leaderId, memberIds) {
+  if (new Set(memberIds).size !== memberIds.length) {
+    return { error: "A team cannot include duplicate employees." };
+  }
+  if (memberIds.includes(leaderId)) {
+    return { error: "The team leader cannot also be listed as an employee member." };
+  }
+  const leader = await User.findById(leaderId, "role isActive");
+  if (!leader || leader.isActive === false || leader.role !== "Manager") {
+    return { error: "Choose an active Manager as the team leader." };
+  }
+  const members = memberIds.length
+    ? await User.find({ _id: { $in: memberIds }, role: "Employee", isActive: true }).select("_id")
+    : [];
+  if (members.length !== memberIds.length) {
+    return { error: "Every team member must be an active Employee." };
+  }
+  return { leader: leader._id, members: members.map((member) => member._id) };
+}
+
+async function validateProjectAssignments(managerId, teamIds, user) {
+  if (new Set(teamIds).size !== teamIds.length) {
+    return { error: "A project cannot include the same team more than once." };
+  }
+  const manager = await User.findById(managerId, "role isActive");
+  if (!manager || manager.isActive === false || manager.role !== "Manager") {
+    return { error: "Choose an active Manager for this project." };
+  }
+  if (user.role === "Manager" && !sameId(manager._id, user._id)) {
+    return { error: "Managers can assign only themselves to their projects." };
+  }
+  const teams = teamIds.length ? await Team.find({ _id: { $in: teamIds } }).select("leader") : [];
+  if (teams.length !== teamIds.length) {
+    return { error: "Every selected team must exist." };
+  }
+  if (user.role === "Manager" && teams.some((team) => !sameId(team.leader, user._id))) {
+    return { status: 403, error: "Managers can use only teams they lead." };
+  }
+  return { manager: manager._id, teams: teams.map((team) => team._id) };
+}
+
+async function projectProgress(projects) {
+  const projectIds = projects.map((project) => project._id);
+  if (!projectIds.length) return new Map();
+  const totals = await Task.aggregate([
+    { $match: { project: { $in: projectIds } } },
+    {
+      $group: {
+        _id: "$project",
+        total: { $sum: 1 },
+        completed: { $sum: { $cond: [{ $eq: ["$status", "Completed"] }, 1, 0] } },
+      },
+    },
+  ]);
+  return new Map(totals.map((entry) => [
+    entry._id.toString(),
+    {
+      total: entry.total,
+      completed: entry.completed,
+      percent: entry.total ? Math.round((entry.completed / entry.total) * 100) : 0,
+    },
+  ]));
 }
 
 function reportFileDetails(file) {
@@ -434,7 +703,7 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-app.post("/api/auth/register", async (req, res, next) => {
+app.post("/api/auth/register", authRateLimiter, async (req, res, next) => {
   const body = req.body || {};
   const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -463,7 +732,7 @@ app.post("/api/auth/register", async (req, res, next) => {
   }
 });
 
-app.post("/api/auth/login", async (req, res) => {
+app.post("/api/auth/login", authRateLimiter, async (req, res) => {
   const body = req.body || {};
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = typeof body.password === "string" ? body.password : "";
@@ -472,6 +741,10 @@ app.post("/api/auth/login", async (req, res) => {
   if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
     clearAuthCookie(res);
     return res.status(401).json({ message: "Email or password is incorrect." });
+  }
+  if (user.isActive === false) {
+    clearAuthCookie(res);
+    return res.status(403).json({ message: "This account is inactive. Contact an administrator." });
   }
 
   setAuthCookie(res, user);
@@ -488,40 +761,458 @@ app.get("/api/auth/me", requireAuth, async (req, res) => {
 });
 
 app.get("/api/users", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res) => {
-  const filter = req.user.role === "Admin" ? {} : { role: "Employee" };
-  const users = await User.find(filter, "fullName email role createdAt").sort({ fullName: 1 }).lean();
-  return res.json(users.map((user) => ({
-    id: user._id.toString(),
-    fullName: user.fullName,
-    email: user.email,
-    role: user.role || "Employee",
-    createdAt: user.createdAt,
-  })));
+  const { page, limit, skip } = getPagination(req.query);
+  const filter = {};
+  if (req.user.role === "Manager") {
+    const memberIds = await Team.find({ leader: req.user._id }).distinct("members");
+    filter._id = { $in: memberIds };
+    filter.role = "Employee";
+  }
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    filter.$or = [{ fullName: pattern }, { email: pattern }];
+  }
+  if (req.query.role) {
+    if (!userRoles.includes(req.query.role)) return res.status(400).json({ message: "Choose a valid role filter." });
+    if (req.user.role === "Admin" || req.query.role === "Employee") filter.role = req.query.role;
+  }
+  if (req.query.active !== undefined) {
+    if (!["true", "false"].includes(req.query.active)) return res.status(400).json({ message: "Choose a valid account status filter." });
+    filter.isActive = req.query.active === "true";
+  }
+  const [users, total] = await Promise.all([
+    User.find(filter).sort({ fullName: 1, _id: 1 }).skip(skip).limit(limit).lean(),
+    User.countDocuments(filter),
+  ]);
+  return res.json({ items: users.map(publicUser), pagination: paginationResult(page, limit, total) });
 });
 
-app.patch("/api/users/:userId/role", requireAuth, authorizeRoles("Admin"), async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.userId)) {
-    return res.status(400).json({ message: "User ID is invalid." });
+app.post("/api/users", requireAuth, authorizeRoles("Admin"), async (req, res, next) => {
+  const { fullName, email, password, role, isActive = true } = req.body || {};
+  const cleanName = typeof fullName === "string" ? fullName.trim() : "";
+  const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+  if (cleanName.length < 2 || cleanName.length > 120) return res.status(400).json({ message: "Name must be between 2 and 120 characters." });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 254) return res.status(400).json({ message: "Enter a valid email address." });
+  if (typeof password !== "string" || password.length < 8 || password.length > 72) return res.status(400).json({ message: "Password must be between 8 and 72 characters." });
+  if (!userRoles.includes(role)) return res.status(400).json({ message: "Choose a valid user role." });
+  if (typeof isActive !== "boolean") return res.status(400).json({ message: "Account status must be active or inactive." });
+  try {
+    const user = await User.create({
+      fullName: cleanName,
+      email: cleanEmail,
+      passwordHash: await bcrypt.hash(password, 12),
+      role,
+      isActive,
+    });
+    return res.status(201).json({ user: publicUser(user) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "An account with that email already exists." });
+    return next(error);
   }
-  const { role } = req.body || {};
-  if (!["Admin", "Manager", "Employee"].includes(role)) {
-    return res.status(400).json({ message: "Choose a valid user role." });
-  }
-  if (new mongoose.Types.ObjectId(req.params.userId).equals(req.user._id) && role !== "Admin") {
-    return res.status(400).json({ message: "Admins cannot change their own role." });
-  }
-  const user = await User.findByIdAndUpdate(
-    req.params.userId,
-    { $set: { role } },
-    { new: true, runValidators: true },
-  );
+});
+
+async function updateManagedUser(req, res, next, roleOnly = false) {
+  if (!validId(req.params.userId)) return res.status(400).json({ message: "User ID is invalid." });
+  const user = await User.findById(req.params.userId);
   if (!user) return res.status(404).json({ message: "User not found." });
-  return res.json({ user: publicUser(user) });
+  const body = req.body || {};
+  const updates = {};
+  if (roleOnly || Object.hasOwn(body, "role")) {
+    const role = roleOnly ? body.role : body.role;
+    if (!userRoles.includes(role)) return res.status(400).json({ message: "Choose a valid user role." });
+    updates.role = role;
+  }
+  if (!roleOnly && Object.hasOwn(body, "fullName")) {
+    const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
+    if (fullName.length < 2 || fullName.length > 120) return res.status(400).json({ message: "Name must be between 2 and 120 characters." });
+    updates.fullName = fullName;
+  }
+  if (!roleOnly && Object.hasOwn(body, "email")) {
+    const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return res.status(400).json({ message: "Enter a valid email address." });
+    updates.email = email;
+  }
+  if (!roleOnly && Object.hasOwn(body, "isActive")) {
+    if (typeof body.isActive !== "boolean") return res.status(400).json({ message: "Account status must be active or inactive." });
+    updates.isActive = body.isActive;
+  }
+  if (!roleOnly && Object.hasOwn(body, "password") && body.password !== "") {
+    if (typeof body.password !== "string" || body.password.length < 8 || body.password.length > 72) return res.status(400).json({ message: "Password must be between 8 and 72 characters." });
+    updates.passwordHash = await bcrypt.hash(body.password, 12);
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ message: "Provide at least one valid user field to update." });
+  if (sameId(user._id, req.user._id) && (updates.role && updates.role !== "Admin" || updates.isActive === false)) {
+    return res.status(400).json({ message: "Admins cannot deactivate themselves or change their own role." });
+  }
+  if (user.role === "Admin" && user.isActive && (updates.role && updates.role !== "Admin" || updates.isActive === false)) {
+    const activeAdmins = await User.countDocuments({ role: "Admin", isActive: true });
+    if (activeAdmins <= 1) return res.status(409).json({ message: "The last active Admin cannot be deactivated or demoted." });
+  }
+  if (updates.role && updates.role !== "Manager") {
+    const [ledTeams, managedProjects] = await Promise.all([
+      Team.countDocuments({ leader: user._id }),
+      Project.countDocuments({ manager: user._id }),
+    ]);
+    if (ledTeams || managedProjects) return res.status(409).json({ message: "Reassign this user's teams and projects before changing their role from Manager." });
+  }
+  if (updates.role && updates.role !== user.role && updates.role !== "Employee") {
+    const [memberTeams, assignedTasks] = await Promise.all([
+      Team.countDocuments({ members: user._id }),
+      Task.countDocuments({ assignedTo: user._id }),
+    ]);
+    if (memberTeams || assignedTasks) {
+      return res.status(409).json({ message: "Remove this user from employee team memberships and reassign their tasks before changing their role." });
+    }
+  }
+  Object.assign(user, updates);
+  try {
+    await user.save();
+    return res.json({ user: publicUser(user) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "An account with that email already exists." });
+    return next(error);
+  }
+}
+
+app.patch("/api/users/:userId/role", requireAuth, authorizeRoles("Admin"), (req, res, next) => updateManagedUser(req, res, next, true));
+app.put("/api/users/:userId", requireAuth, authorizeRoles("Admin"), (req, res, next) => updateManagedUser(req, res, next));
+
+app.delete("/api/users/:userId", requireAuth, authorizeRoles("Admin"), async (req, res) => {
+  if (!validId(req.params.userId)) return res.status(400).json({ message: "User ID is invalid." });
+  const user = await User.findById(req.params.userId);
+  if (!user) return res.status(404).json({ message: "User not found." });
+  if (sameId(user._id, req.user._id)) return res.status(400).json({ message: "You cannot delete your own account." });
+  if (user.role === "Admin" && user.isActive && await User.countDocuments({ role: "Admin", isActive: true }) <= 1) {
+    return res.status(409).json({ message: "The last active Admin cannot be deleted." });
+  }
+  const [ledTeams, memberTeams, managedProjects, createdTasks, assignedTasks] = await Promise.all([
+    Team.countDocuments({ leader: user._id }),
+    Team.countDocuments({ members: user._id }),
+    Project.countDocuments({ manager: user._id }),
+    Task.countDocuments({ owner: user._id }),
+    Task.countDocuments({ assignedTo: user._id }),
+  ]);
+  if (ledTeams || memberTeams || managedProjects || createdTasks || assignedTasks) {
+    return res.status(409).json({ message: "This user is referenced by teams, projects, or tasks. Deactivate the account instead, or reassign those records first." });
+  }
+  await user.deleteOne();
+  return res.json({ message: "User deleted." });
+});
+
+app.get("/api/teams", requireAuth, async (req, res) => {
+  const { page, limit, skip } = getPagination(req.query);
+  const filter = await teamScopeForUser(req.user);
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    filter.$or = [{ name: pattern }, { description: pattern }];
+  }
+  const [teams, total] = await Promise.all([
+    Team.find(filter).populate("leader", "fullName email role isActive").populate("members", "fullName email role isActive").sort({ name: 1 }).skip(skip).limit(limit),
+    Team.countDocuments(filter),
+  ]);
+  return res.json({ items: teams.map(publicTeam), pagination: paginationResult(page, limit, total) });
+});
+
+app.get("/api/teams/:teamId", requireAuth, async (req, res) => {
+  if (!validId(req.params.teamId)) return res.status(400).json({ message: "Team ID is invalid." });
+  const team = await Team.findOne({ _id: req.params.teamId, ...(await teamScopeForUser(req.user)) })
+    .populate("leader", "fullName email role isActive")
+    .populate("members", "fullName email role isActive");
+  if (!team) return res.status(404).json({ message: "Team not found." });
+  return res.json({ team: publicTeam(team) });
+});
+
+app.post("/api/teams", requireAuth, authorizeRoles("Admin"), async (req, res, next) => {
+  const body = req.body || {};
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const description = typeof body.description === "string" ? body.description.trim() : "";
+  const leaderId = body.leaderId;
+  const memberIds = body.memberIds;
+  if (name.length < 2 || name.length > 120) return res.status(400).json({ message: "Team name must be between 2 and 120 characters." });
+  if (description.length > 1200) return res.status(400).json({ message: "Team description must be 1,200 characters or fewer." });
+  if (!validId(leaderId) || !Array.isArray(memberIds) || memberIds.some((id) => !validId(id))) {
+    return res.status(400).json({ message: "Choose a valid team leader and employee list." });
+  }
+  const assignments = await validateTeamAssignments(leaderId, memberIds);
+  if (assignments.error) return res.status(400).json({ message: assignments.error });
+  try {
+    const team = await Team.create({ name, description, leader: assignments.leader, members: assignments.members, createdBy: req.user._id });
+    await team.populate("leader", "fullName email role isActive");
+    await team.populate("members", "fullName email role isActive");
+    return res.status(201).json({ team: publicTeam(team) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "A team with that name already exists." });
+    return next(error);
+  }
+});
+
+app.put("/api/teams/:teamId", requireAuth, authorizeRoles("Admin"), async (req, res, next) => {
+  if (!validId(req.params.teamId)) return res.status(400).json({ message: "Team ID is invalid." });
+  const team = await Team.findById(req.params.teamId);
+  if (!team) return res.status(404).json({ message: "Team not found." });
+  const body = req.body || {};
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const description = typeof body.description === "string" ? body.description.trim() : "";
+  if (name.length < 2 || name.length > 120) return res.status(400).json({ message: "Team name must be between 2 and 120 characters." });
+  if (description.length > 1200 || !validId(body.leaderId) || !Array.isArray(body.memberIds) || body.memberIds.some((id) => !validId(id))) {
+    return res.status(400).json({ message: "Enter a valid team description, leader, and employee list." });
+  }
+  const assignments = await validateTeamAssignments(body.leaderId, body.memberIds);
+  if (assignments.error) return res.status(400).json({ message: assignments.error });
+  const removedMembers = team.members.filter((member) => !assignments.members.some((id) => sameId(id, member)));
+  if (removedMembers.length && await Task.exists({ team: team._id, assignedTo: { $in: removedMembers } })) {
+    return res.status(409).json({ message: "Reassign tasks for removed employees before changing team membership." });
+  }
+  team.set({ name, description, leader: assignments.leader, members: assignments.members });
+  try {
+    await team.save();
+    await team.populate("leader", "fullName email role isActive");
+    await team.populate("members", "fullName email role isActive");
+    return res.json({ team: publicTeam(team) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "A team with that name already exists." });
+    return next(error);
+  }
+});
+
+app.delete("/api/teams/:teamId", requireAuth, authorizeRoles("Admin"), async (req, res) => {
+  if (!validId(req.params.teamId)) return res.status(400).json({ message: "Team ID is invalid." });
+  const team = await Team.findById(req.params.teamId);
+  if (!team) return res.status(404).json({ message: "Team not found." });
+  const [projects, tasks] = await Promise.all([
+    Project.countDocuments({ teams: team._id }),
+    Task.countDocuments({ team: team._id }),
+  ]);
+  if (projects || tasks) return res.status(409).json({ message: "Remove this team from its projects and tasks before deleting it." });
+  await team.deleteOne();
+  return res.json({ message: "Team deleted." });
+});
+
+app.get("/api/projects", requireAuth, async (req, res) => {
+  const { page, limit, skip } = getPagination(req.query);
+  const filters = [await projectScopeForUser(req.user)];
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    filters.push({ $or: [{ name: pattern }, { description: pattern }] });
+  }
+  if (req.query.status) {
+    if (!projectStatuses.includes(req.query.status)) return res.status(400).json({ message: "Choose a valid project status filter." });
+    filters.push({ status: req.query.status });
+  }
+  const filter = combineFilters(...filters);
+  const [projects, total] = await Promise.all([
+    Project.find(filter).populate("manager", "fullName email").populate("teams", "name").sort({ updatedAt: -1 }).skip(skip).limit(limit),
+    Project.countDocuments(filter),
+  ]);
+  const progress = await projectProgress(projects);
+  return res.json({
+    items: projects.map((project) => publicProject(project, progress.get(project._id.toString()) || { total: 0, completed: 0, percent: 0 })),
+    pagination: paginationResult(page, limit, total),
+  });
+});
+
+app.get("/api/projects/:projectId", requireAuth, async (req, res) => {
+  if (!validId(req.params.projectId)) return res.status(400).json({ message: "Project ID is invalid." });
+  const project = await Project.findOne({ _id: req.params.projectId, ...(await projectScopeForUser(req.user)) })
+    .populate("manager", "fullName email")
+    .populate("teams", "name");
+  if (!project) return res.status(404).json({ message: "Project not found." });
+  const progress = await projectProgress([project]);
+  return res.json({ project: publicProject(project, progress.get(project._id.toString()) || { total: 0, completed: 0, percent: 0 }) });
+});
+
+app.post("/api/projects", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res, next) => {
+  const body = req.body || {};
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const description = typeof body.description === "string" ? body.description.trim() : "";
+  const startDate = dateValue(body.startDate);
+  const endDate = dateValue(body.endDate);
+  const managerId = req.user.role === "Manager" ? req.user._id.toString() : body.managerId;
+  const teamIds = body.teamIds;
+  const status = body.status || "Planning";
+  if (name.length < 2 || name.length > 160) return res.status(400).json({ message: "Project name must be between 2 and 160 characters." });
+  if (description.length > 4000) return res.status(400).json({ message: "Project description must be 4,000 characters or fewer." });
+  if (!startDate) return res.status(400).json({ message: "Choose a valid project start date." });
+  if (body.endDate && !endDate) return res.status(400).json({ message: "Choose a valid project end date." });
+  if (endDate && endDate < startDate) return res.status(400).json({ message: "Project end date must be on or after its start date." });
+  if (!validId(managerId) || !Array.isArray(teamIds) || teamIds.some((id) => !validId(id))) {
+    return res.status(400).json({ message: "Choose a valid project manager and team list." });
+  }
+  if (!projectStatuses.includes(status)) return res.status(400).json({ message: "Choose a valid project status." });
+  const assignments = await validateProjectAssignments(managerId, teamIds, req.user);
+  if (assignments.error) return res.status(assignments.status || 400).json({ message: assignments.error });
+  try {
+    const project = await Project.create({
+      name,
+      description,
+      startDate,
+      endDate,
+      manager: assignments.manager,
+      teams: assignments.teams,
+      status,
+      createdBy: req.user._id,
+    });
+    await project.populate("manager", "fullName email");
+    await project.populate("teams", "name");
+    return res.status(201).json({ project: publicProject(project, { total: 0, completed: 0, percent: 0 }) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "A project with that name already exists." });
+    return next(error);
+  }
+});
+
+app.put("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res, next) => {
+  if (!validId(req.params.projectId)) return res.status(400).json({ message: "Project ID is invalid." });
+  const project = await Project.findOne({ _id: req.params.projectId, ...(await projectScopeForUser(req.user)) });
+  if (!project) return res.status(404).json({ message: "Project not found." });
+  const body = req.body || {};
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const description = typeof body.description === "string" ? body.description.trim() : "";
+  const startDate = dateValue(body.startDate);
+  const endDate = dateValue(body.endDate);
+  const managerId = req.user.role === "Manager" ? req.user._id.toString() : body.managerId;
+  const teamIds = body.teamIds;
+  if (name.length < 2 || name.length > 160) return res.status(400).json({ message: "Project name must be between 2 and 160 characters." });
+  if (description.length > 4000) return res.status(400).json({ message: "Project description must be 4,000 characters or fewer." });
+  if (!startDate) return res.status(400).json({ message: "Choose a valid project start date." });
+  if (body.endDate && !endDate) return res.status(400).json({ message: "Choose a valid project end date." });
+  if (endDate && endDate < startDate) return res.status(400).json({ message: "Project end date must be on or after its start date." });
+  if (!validId(managerId) || !Array.isArray(teamIds) || teamIds.some((id) => !validId(id))) {
+    return res.status(400).json({ message: "Choose a valid project manager and team list." });
+  }
+  const status = body.status || project.status;
+  if (!projectStatuses.includes(status)) return res.status(400).json({ message: "Choose a valid project status." });
+  const assignments = await validateProjectAssignments(managerId, teamIds, req.user);
+  if (assignments.error) return res.status(assignments.status || 400).json({ message: assignments.error });
+  const removedTeams = project.teams.filter((teamId) => !assignments.teams.some((id) => sameId(id, teamId)));
+  if (removedTeams.length && await Task.exists({ project: project._id, team: { $in: removedTeams } })) {
+    return res.status(409).json({ message: "Move tasks out of removed teams before changing project membership." });
+  }
+  project.set({
+    name,
+    description,
+    startDate,
+    endDate,
+    manager: assignments.manager,
+    teams: assignments.teams,
+    status,
+  });
+  try {
+    await project.save();
+    await project.populate("manager", "fullName email");
+    await project.populate("teams", "name");
+    const progress = await projectProgress([project]);
+    return res.json({ project: publicProject(project, progress.get(project._id.toString()) || { total: 0, completed: 0, percent: 0 }) });
+  } catch (error) {
+    if (error.code === 11000) return res.status(409).json({ message: "A project with that name already exists." });
+    return next(error);
+  }
+});
+
+app.delete("/api/projects/:projectId", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res) => {
+  if (!validId(req.params.projectId)) return res.status(400).json({ message: "Project ID is invalid." });
+  const project = await Project.findOne({ _id: req.params.projectId, ...(await projectScopeForUser(req.user)) });
+  if (!project) return res.status(404).json({ message: "Project not found." });
+  if (await Task.exists({ project: project._id })) {
+    return res.status(409).json({ message: "Move or delete this project's tasks before deleting it." });
+  }
+  await project.deleteOne();
+  return res.json({ message: "Project deleted." });
+});
+
+app.get("/api/dashboard", requireAuth, async (req, res) => {
+  const [teamFilter, projectFilter, taskFilter] = await Promise.all([
+    teamScopeForUser(req.user),
+    projectScopeForUser(req.user),
+    taskScopeForUser(req.user),
+  ]);
+  const teams = await Team.find(teamFilter).select("leader members").lean();
+  const visibleUserIds = req.user.role === "Admin"
+    ? null
+    : [...new Set([req.user._id.toString(), ...teams.map((team) => team.leader.toString()), ...teams.flatMap((team) => team.members.map((id) => id.toString()))])];
+  const usersFilter = visibleUserIds ? { _id: { $in: visibleUserIds } } : {};
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+  const [
+    totalUsers,
+    activeUsers,
+    totalTeams,
+    totalProjects,
+    activeProjects,
+    completedProjects,
+    totalTasks,
+    assignedTasks,
+    overdueTasks,
+    taskStatusCounts,
+    visibleProjects,
+  ] = await Promise.all([
+    User.countDocuments(usersFilter),
+    User.countDocuments(combineFilters(usersFilter, { isActive: true })),
+    Team.countDocuments(teamFilter),
+    Project.countDocuments(projectFilter),
+    Project.countDocuments(combineFilters(projectFilter, { status: "Active" })),
+    Project.countDocuments(combineFilters(projectFilter, { status: "Completed" })),
+    Task.countDocuments(taskFilter),
+    Task.countDocuments(combineFilters(taskFilter, { assignedTo: req.user._id })),
+    Task.countDocuments(combineFilters(taskFilter, { assignedTo: req.user._id, deadline: { $lt: today }, status: { $ne: "Completed" } })),
+    Promise.all(taskStatuses.map(async (status) => [status, await Task.countDocuments(combineFilters(taskFilter, { status }))])),
+    Project.find(projectFilter).sort({ updatedAt: -1 }).limit(6).populate("manager", "fullName email").populate("teams", "name"),
+  ]);
+  const progress = await projectProgress(visibleProjects);
+  return res.json({
+    users: { total: totalUsers, active: activeUsers },
+    teams: { total: totalTeams },
+    projects: { total: totalProjects, active: activeProjects, completed: completedProjects },
+    tasks: {
+      total: totalTasks,
+      assigned: assignedTasks,
+      overdue: overdueTasks,
+      byStatus: Object.fromEntries(taskStatusCounts),
+    },
+    projectProgress: visibleProjects.map((project) => publicProject(
+      project,
+      progress.get(project._id.toString()) || { total: 0, completed: 0, percent: 0 },
+    )),
+  });
 });
 
 app.get("/api/tasks", requireAuth, async (req, res) => {
-  const tasks = await Task.find(taskScopeForUser(req.user)).sort({ createdAt: -1 }).lean();
-  return res.json(tasks.map(publicTask));
+  const { page, limit, skip } = getPagination(req.query);
+  const filters = [await taskScopeForUser(req.user)];
+  const search = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 120) : "";
+  if (search) {
+    const pattern = new RegExp(escapeRegex(search), "i");
+    filters.push({ $or: [{ title: pattern }, { description: pattern }, { assignee: pattern }] });
+  }
+  if (req.query.status) {
+    if (!taskStatuses.includes(req.query.status)) return res.status(400).json({ message: "Choose a valid task status filter." });
+    filters.push({ status: req.query.status });
+  }
+  if (req.query.priority) {
+    if (!["Low", "Medium", "High"].includes(req.query.priority)) return res.status(400).json({ message: "Choose a valid task priority filter." });
+    filters.push({ priority: req.query.priority });
+  }
+  for (const field of ["projectId", "teamId"]) {
+    if (req.query[field] !== undefined) {
+      if (!validId(req.query[field])) return res.status(400).json({ message: `Choose a valid ${field === "projectId" ? "project" : "team"} filter.` });
+      filters.push({ [field === "projectId" ? "project" : "team"]: new mongoose.Types.ObjectId(req.query[field]) });
+    }
+  }
+  const filter = combineFilters(...filters);
+  const [tasks, total] = await Promise.all([
+    Task.find(filter)
+      .populate("assignedTo", "fullName")
+      .populate("project", "name")
+      .populate("team", "name")
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    Task.countDocuments(filter),
+  ]);
+  return res.json({ items: tasks.map(publicTask), pagination: paginationResult(page, limit, total) });
 });
 
 app.post("/api/tasks/summarize", requireAuth, async (req, res, next) => {
@@ -545,13 +1236,17 @@ app.post("/api/tasks/summarize", requireAuth, async (req, res, next) => {
 app.post("/api/tasks", requireAuth, authorizeRoles("Admin", "Manager"), reportUpload.single("report"), async (req, res, next) => {
   const { values, error } = validateTaskInput(req.body);
   if (error) return res.status(400).json({ message: error });
-  const assigneeError = await applyTaskAssignee(values, req.user);
-  if (assigneeError) return res.status(assigneeError.status).json({ message: assigneeError.message });
+  const relations = await validateTaskRelations(values, req.user, { requireAssignmentScope: true });
+  if (relations.error) return res.status(relations.status || 400).json({ message: relations.error });
+  values.assignee = relations.assignee?.fullName || "";
 
   let report;
   try {
     if (req.file) report = await uploadTaskReport(req.file);
     const task = await Task.create({ ...values, owner: req.userId, ...(report ? { report } : {}) });
+    await task.populate("assignedTo", "fullName");
+    await task.populate("project", "name");
+    await task.populate("team", "name");
     return res.status(201).json(publicTask(task));
   } catch (requestError) {
     if (report) await removeUploadedReport(report);
@@ -579,9 +1274,7 @@ app.get("/api/tasks/:taskId/report", requireAuth, async (req, res) => {
 });
 
 app.put("/api/tasks/:taskId", requireAuth, taskUpdateUpload, async (req, res, next) => {
-  if (!mongoose.isValidObjectId(req.params.taskId)) {
-    return res.status(400).json({ message: "Task ID is invalid." });
-  }
+  if (!validId(req.params.taskId)) return res.status(400).json({ message: "Task ID is invalid." });
   const { values, error } = validateTaskInput(req.body, { partial: true });
   if (error) return res.status(400).json({ message: error });
   if (Object.keys(values).length === 0 && !req.file) {
@@ -593,8 +1286,15 @@ app.put("/api/tasks/:taskId", requireAuth, taskUpdateUpload, async (req, res, ne
 
   const task = await findAccessibleTask(req.user, req.params.taskId);
   if (!task) return res.status(404).json({ message: "Task not found." });
-  const assigneeError = await applyTaskAssignee(values, req.user);
-  if (assigneeError) return res.status(assigneeError.status).json({ message: assigneeError.message });
+  const relationChanges = Object.hasOwn(values, "project") || Object.hasOwn(values, "team")
+    || Object.hasOwn(values, "assignedTo") && !sameId(values.assignedTo, task.assignedTo);
+  const relations = await validateTaskRelations({
+    project: Object.hasOwn(values, "project") ? values.project : task.project,
+    team: Object.hasOwn(values, "team") ? values.team : task.team,
+    assignedTo: Object.hasOwn(values, "assignedTo") ? values.assignedTo : task.assignedTo,
+  }, req.user, { requireAssignmentScope: relationChanges });
+  if (relations.error) return res.status(relations.status || 400).json({ message: relations.error });
+  if (Object.hasOwn(values, "assignedTo")) values.assignee = relations.assignee?.fullName || "";
   const previousReport = task.report ? task.report.toObject() : null;
   let uploadedReport;
 
@@ -603,6 +1303,9 @@ app.put("/api/tasks/:taskId", requireAuth, taskUpdateUpload, async (req, res, ne
     task.set(values);
     if (uploadedReport) task.report = uploadedReport;
     await task.save();
+    await task.populate("assignedTo", "fullName");
+    await task.populate("project", "name");
+    await task.populate("team", "name");
   } catch (requestError) {
     if (uploadedReport) await removeUploadedReport(uploadedReport);
     return next(requestError);
@@ -620,11 +1323,9 @@ app.put("/api/tasks/:taskId", requireAuth, taskUpdateUpload, async (req, res, ne
   return res.json({ ...publicTask(task), ...(warning ? { warning } : {}) });
 });
 
-app.delete("/api/tasks/:taskId", requireAuth, authorizeRoles("Admin"), async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.taskId)) {
-    return res.status(400).json({ message: "Task ID is invalid." });
-  }
-  const task = await Task.findById(req.params.taskId);
+app.delete("/api/tasks/:taskId", requireAuth, authorizeRoles("Admin", "Manager"), async (req, res) => {
+  if (!validId(req.params.taskId)) return res.status(400).json({ message: "Task ID is invalid." });
+  const task = await findAccessibleTask(req.user, req.params.taskId);
   if (!task) return res.status(404).json({ message: "Task not found." });
   const report = task.report ? task.report.toObject() : null;
   await task.deleteOne();
@@ -668,7 +1369,12 @@ app.use((error, req, res, next) => {
 
 try {
   await mongoose.connect(mongoUri);
-  await User.updateMany({ role: { $exists: false } }, { $set: { role: "Employee" } });
+  await Promise.all([
+    User.updateMany({ role: { $exists: false } }, { $set: { role: "Employee" } }),
+    User.updateMany({ isActive: { $exists: false } }, { $set: { isActive: true } }),
+    Task.updateMany({ status: "Open" }, { $set: { status: "Pending" } }),
+    Task.updateMany({ status: { $exists: false } }, { $set: { status: "Pending" } }),
+  ]);
   if (adminEmail) {
     const result = await User.updateOne({ email: adminEmail }, { $set: { role: "Admin" } });
     if (result.matchedCount === 0) {
